@@ -414,6 +414,9 @@ function ConversationTimelineImpl({
     return () => observer.disconnect();
   }, [hasHeaderSlot]);
   const [liveNowMs, setLiveNowMs] = useState(() => Date.now());
+  // nowMs 只服务运行中「工作中 N 秒」：builder 内部按 turn 缓存，非 running turn 的
+  // unit 不受 nowMs 变化影响（引用复用），每秒 tick 至多重建 running turn（通常 1 个）
+  // 而不是整窗 render units——这是 builder 与本组件之间的引用契约。
   const renderUnits = useMemo(
     () =>
       buildConversationTurnRenderUnits(rows, {
@@ -574,6 +577,7 @@ function ConversationTimelineImpl({
 
     // 运行中的 assistant work 状态文案要显示“工作中 N 秒”并随时间推进；
     // 完成态耗时由协议事实固定，builder 会拒绝把这个 UI 时钟用于已结束轮次。
+    // tick 只换 nowMs；render units 的重建面由 builder 缓存收敛到 running turn。
     setLiveNowMs(Date.now());
     const timer = window.setInterval(() => {
       setLiveNowMs(Date.now());

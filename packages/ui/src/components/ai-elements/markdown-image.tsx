@@ -361,6 +361,9 @@ export function MarkdownImage({
           )}
           data-markdown-image=""
           data-streamdown="image"
+          // 流式 markdown 每帧重解析时同 src 图片会反复进入解码路径；
+          // 声明异步解码避免主线程被图片解码阻塞（与 loading="lazy" 同类提示）。
+          decoding="async"
           draggable={false}
           loading="lazy"
           onError={(event) => {

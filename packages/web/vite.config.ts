@@ -23,6 +23,22 @@ function resolveZCodeEnv(value: string | undefined): "test" | "production" {
   return value?.trim().toLowerCase() === "production" ? "production" : "test";
 }
 
+// 重型三方依赖按域拆 chunk：这些库只服务懒加载路径（预览路由、终端、markdown
+// 图表/公式/高亮），静态打进主 chunk 会拖慢首屏。规则按包名匹配最后一个
+// node_modules 段；pnpm 的 .pnpm/<pkg>@<ver>/node_modules/<pkg> 布局同样命中。
+// pdf.js 的 worker 走 `?url` 资源（pdf-viewer.tsx），不受模块分块影响。
+const HEAVY_VENDOR_CHUNK_RULES: readonly { name: string; packages: RegExp }[] = [
+  // PDF 预览链：pdfjs 本体 + react-pdf 封装。
+  { name: "pdfjs", packages: /[\\/]node_modules[\\/](pdfjs-dist|react-pdf)[\\/]/ },
+  // 终端：xterm 主包与官方 addon。
+  { name: "xterm", packages: /[\\/]node_modules[\\/]@xterm[\\/]/ },
+  // 注意：不要给 mermaid/katex/shiki 或 docx/xlsx/pptx 预览器建组。聊天 markdown 静态
+  // 依赖 @streamdown/code|math（katex/shiki 核心），office 预览链中 docx 等也至少有一家
+  // 静态可达；manualChunks 会把"静态需要的那家"与"其余按需加载的几家"合并成单 chunk，
+  // 整块从入口静态可达并被 modulepreload（实测 render-heavy 21.9MB、office-preview
+  // 4.4MB 全量预取），比不分组更差。这几家交给 rolldown 自动按需拆分（已两次构建验证）。
+];
+
 export default defineConfig(({ mode }) => {
   // `.env*` 只提供链接常量；当前产品环境由启动脚本或 CI 注入 ZCODE_ENV。
   // 启动脚本通过 process.env 显式选择 test/production；它必须优先于 .env 文件，
@@ -96,6 +112,17 @@ export default defineConfig(({ mode }) => {
     build: {
       // 生产不在浏览器产物暴露 sourceMappingURL，避免客户端侧还原业务源码。
       sourcemap: mode === "production" ? "hidden" : true,
+      rollupOptions: {
+        output: {
+          manualChunks(id: string): string | undefined {
+            if (!id.includes("node_modules")) return undefined;
+            for (const rule of HEAVY_VENDOR_CHUNK_RULES) {
+              if (rule.packages.test(id)) return rule.name;
+            }
+            return undefined;
+          },
+        },
+      },
     },
   };
 });

@@ -9,16 +9,15 @@ import {
 } from "@zcode/shared";
 import { TooltipProvider } from "@/components/ui/tooltip.js";
 import { Button } from "@/components/ui/button.js";
+import { ChatLoading } from "@/components/ai-elements/chat-loading.js";
+import { LazySettingsPage } from "@/root/lazySettingsPage.js";
 import { PlatformProvider } from "@/hooks/usePlatform.js";
 import { ServiceProvider } from "@/hooks/useServices.js";
 import { useDynamicWorkflowAvailabilityLoader } from "@/hooks/useDynamicWorkflowAvailability.js";
-import { DirectoryBrowser } from "@/DirectoryBrowser.js";
 import { useTabPersistence } from "@/hooks/useTabPersistence.js";
 import { useTokenRefresh } from "@/hooks/useTokenRefresh.js";
 import { useWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
-import { SSHDialog } from "@/SSHDialog.js";
-import { SettingsPage } from "@/SettingsPage.js";
 import { CodingPlanUpgradeDialogProvider } from "@/settings/CodingPlanUpgradeDialogProvider.js";
 import { WelcomeScreen, type LoginCompleteReason } from "@/WelcomeScreen.js";
 import { setDefaultFileDisplayBasePath } from "@/lib/fileDisplay.js";
@@ -85,6 +84,19 @@ import {
 } from "@/v4/telemetry/ConversationTelemetryAttachment.js";
 
 const DEFAULT_LUCIDE_STROKE_WIDTH = 1.5;
+
+// 非首屏重型面做代码分割：Settings 页、SSH 连接向导与目录浏览器都不参与首屏渲染，
+// 静态 import 会把它们连同各自依赖（表单/文件树/远程连接表单）拉进主 chunk。
+// lazy 后首字节与主 chunk 显著变小；占位遵循既有 ChatLoading/空占位风格，不改首屏视觉。
+// SettingsPage 与 WorkspaceSettingsLayer 共用同一 lazy 实例（见 lazySettingsPage.tsx）。
+const SettingsPage = LazySettingsPage;
+const SSHDialog = lazy(() =>
+  import("@/SSHDialog.js").then((module) => ({ default: module.SSHDialog })),
+);
+const DirectoryBrowser = lazy(() =>
+  import("@/DirectoryBrowser.js").then((module) => ({ default: module.DirectoryBrowser })),
+);
+
 interface RemoteConnectionOpenPreference {
   preferredKind?: RemoteTarget["kind"];
   preferredWslDistro?: string;
@@ -232,6 +244,8 @@ function RootInner({
   const [remoteConnectionDialogOpen, setRemoteConnectionDialogOpen] = useState(false);
   const [remoteConnectionOpenPreference, setRemoteConnectionOpenPreference] =
     useState<RemoteConnectionOpenPreference | null>(null);
+  // SSHDialog 懒加载标记：首开前不挂载（chunk 也不加载），首开后保持挂载以保留向导状态。
+  const [sshDialogEverOpened, setSshDialogEverOpened] = useState(false);
   const [directoryBrowserOpen, setDirectoryBrowserOpen] = useState(false);
   const [remoteConnectionInProgress, setRemoteConnectionInProgress] = useState(false);
   const [remoteConnectionRequestId, setRemoteConnectionRequestId] = useState<string | null>(null);
@@ -481,6 +495,9 @@ function RootInner({
   const handleOpenRemoteConnection = useCallback((preference?: RemoteConnectionOpenPreference) => {
     setRemoteConnectionOpenPreference(preference ?? null);
     setRemoteConnectionDialogOpen(true);
+    // SSHDialog 已 lazy：首开前保持未挂载，首次打开后常驻（关闭不卸载），
+    // 向导内部状态（已选步骤/已连 session）与打开前行为保持一致。
+    setSshDialogEverOpened(true);
   }, []);
   const handleOpenDirectoryBrowser = useCallback(() => {
     setDirectoryBrowserOpen(true);
@@ -907,42 +924,50 @@ function RootInner({
   );
   const handleRemoteConnectionDialogOpenChange = useCallback((open: boolean) => {
     setRemoteConnectionDialogOpen(open);
-    if (!open) {
+    if (open) {
+      setSshDialogEverOpened(true);
+    } else {
       setRemoteConnectionOpenPreference(null);
     }
   }, []);
 
-  const remoteConnectionDialog = allowRemoteWorkspace ? (
-    <SSHDialog
-      onConnect={handleConnectRemote}
-      onSelectProject={handleSelectRemoteProject}
-      onCancelSession={handleCancelRemoteProject}
-      localWorkspacePath={localWorkspacePathForRemoteConnection}
-      isWindowsDesktop={isWindowsDesktop}
-      remoteWorkspaceSessions={remoteWorkspaceSessions}
-      open={remoteConnectionDialogOpen}
-      onOpenChange={handleRemoteConnectionDialogOpenChange}
-      onFlowActiveChange={setRemoteConnectionInProgress}
-      onFlowRequestIdChange={setRemoteConnectionRequestId}
-      preferredKind={remoteConnectionOpenPreference?.preferredKind}
-      preferredWslDistro={remoteConnectionOpenPreference?.preferredWslDistro}
-      hideTriggerWhenClosed
-    />
-  ) : null;
+  const remoteConnectionDialog =
+    allowRemoteWorkspace && (remoteConnectionDialogOpen || sshDialogEverOpened) ? (
+      <Suspense fallback={null}>
+        <SSHDialog
+          onConnect={handleConnectRemote}
+          onSelectProject={handleSelectRemoteProject}
+          onCancelSession={handleCancelRemoteProject}
+          localWorkspacePath={localWorkspacePathForRemoteConnection}
+          isWindowsDesktop={isWindowsDesktop}
+          remoteWorkspaceSessions={remoteWorkspaceSessions}
+          open={remoteConnectionDialogOpen}
+          onOpenChange={handleRemoteConnectionDialogOpenChange}
+          onFlowActiveChange={setRemoteConnectionInProgress}
+          onFlowRequestIdChange={setRemoteConnectionRequestId}
+          preferredKind={remoteConnectionOpenPreference?.preferredKind}
+          preferredWslDistro={remoteConnectionOpenPreference?.preferredWslDistro}
+          hideTriggerWhenClosed
+        />
+      </Suspense>
+    ) : null;
   const directoryBrowserDialog = directoryBrowserOpen ? (
     <ScopedErrorBoundary
       scope="directory-browser"
       resetKeys={["directory-browser"]}
       variant="silent"
     >
-      <DirectoryBrowser
-        services={services}
-        onCancel={() => setDirectoryBrowserOpen(false)}
-        onSelect={(path) => {
-          setDirectoryBrowserOpen(false);
-          void handleSelectProject(path);
-        }}
-      />
+      {/* 目录浏览器仅在用户点开时挂载；lazy 首载的空占位与关闭态视觉一致（本来就不渲染内容）。 */}
+      <Suspense fallback={null}>
+        <DirectoryBrowser
+          services={services}
+          onCancel={() => setDirectoryBrowserOpen(false)}
+          onSelect={(path) => {
+            setDirectoryBrowserOpen(false);
+            void handleSelectProject(path);
+          }}
+        />
+      </Suspense>
     </ScopedErrorBoundary>
   ) : null;
 
@@ -1031,7 +1056,16 @@ function RootInner({
               variant="panel"
               className="h-full"
             >
-              <SettingsPage {...settingsLayerProps} />
+              {/* Settings 页首开时 chunk 尚在加载；用既有 ChatLoading 占位，不引入新视觉。 */}
+              <Suspense
+                fallback={
+                  <div className="flex h-full items-center justify-center">
+                    <ChatLoading loading />
+                  </div>
+                }
+              >
+                <SettingsPage {...settingsLayerProps} />
+              </Suspense>
             </ScopedErrorBoundary>
           ) : null
         ) : (

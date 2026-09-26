@@ -36,8 +36,10 @@ import type {
   CommandAck,
   CommandEnvelope,
   CommandType,
+  ConversationRow,
   ConversationSnapshot,
   ConversationRowTarget,
+  QueueItem,
   SessionErrorInfo,
   SessionModelTransition,
   V4ConversationFileChangesResult,
@@ -158,6 +160,7 @@ import {
   resolveConversationShareSelectionPanelVisible,
 } from "@/v4/conversationShareModePolicy.js";
 import { buildConversationTurnRenderUnits } from "@/v4/conversationTurnRenderUnits.js";
+import type { ConversationTurnRenderUnit } from "@/v4/conversationTurnRenderUnits.js";
 import { buildConversationTurnNavigatorItems } from "@/v4/conversationTurnNavigatorHelpers.js";
 import { SessionPluginReferenceIconBoundary } from "@/v4/SessionPluginReferenceIconProvider.js";
 import {
@@ -388,6 +391,17 @@ const EMPTY_SUBAGENT_PROJECTION: NonNullable<ConversationSnapshot["subagents"]> 
   running: [],
   endedTotal: 0,
 };
+
+// 共享只读空常量：内联 `[]` / `new Set()` 会在每次渲染创建新引用，既击穿
+// ConversationTimeline 的 props 稳定边界，也让分享派生在流式期间反复产出新引用
+//（先例见 ConversationTimeline.tsx 的 EMPTY_PENDING_GUIDES）。
+const EMPTY_TIMELINE_ROWS: readonly ConversationRow[] = [];
+const EMPTY_PENDING_GUIDES: readonly QueueItem[] = [];
+const EMPTY_SHARE_RENDER_UNITS: readonly ConversationTurnRenderUnit[] = [];
+const EMPTY_SHARE_NAVIGATOR_ITEMS: ReturnType<typeof buildConversationTurnNavigatorItems> = [];
+const EMPTY_ELIGIBLE_SHARE_ROW_IDS: ReadonlySet<number> = new Set<number>();
+const EMPTY_ELIGIBLE_SHARE_PRODUCT_TURN_IDS: readonly string[] = [];
+const EMPTY_SHARE_TURN_FINGERPRINTS: ReadonlyMap<string, string> = new Map<string, string>();
 
 const MAX_CONVERSATION_FILE_CHANGES_CACHE_ENTRIES = 20;
 
@@ -646,32 +660,44 @@ export function SessionPane({
     enabled: shareSelectionPanelVisible,
     onDismiss: dismissShareSelectionPanel,
   });
+  // 分享流程未激活时这些派生没有任何消费者（dock/选择面板/timeline shareSelection
+  // 全部由 shareActive 门控），却在每个流式帧上全行重建 render units 与 rowsById；
+  // 未激活时短路到共享空引用，避免无谓 O(N) 遍历与下游引用抖动。
   const shareRenderUnits = useMemo(
-    () => buildConversationTurnRenderUnits(snapshot?.rows.window ?? []),
-    [snapshot?.rows.window],
+    () =>
+      shareActive
+        ? buildConversationTurnRenderUnits(snapshot?.rows.window ?? EMPTY_TIMELINE_ROWS)
+        : EMPTY_SHARE_RENDER_UNITS,
+    [shareActive, snapshot?.rows.window],
   );
   const shareItems = useMemo(
     () =>
-      buildConversationTurnNavigatorItems(shareRenderUnits, {
-        assistantEmptyPreview: intl.formatMessage({
-          id: "chat.turnNavigator.emptyAssistant",
-        }),
-        assistantRunningPreview: intl.formatMessage({
-          id: "chat.turnNavigator.runningAssistant",
-        }),
-        userFallbackPreview: intl.formatMessage({
-          id: "chat.turnNavigator.userFallback",
-        }),
-      }),
-    [intl, shareRenderUnits],
+      shareActive
+        ? buildConversationTurnNavigatorItems(shareRenderUnits, {
+            assistantEmptyPreview: intl.formatMessage({
+              id: "chat.turnNavigator.emptyAssistant",
+            }),
+            assistantRunningPreview: intl.formatMessage({
+              id: "chat.turnNavigator.runningAssistant",
+            }),
+            userFallbackPreview: intl.formatMessage({
+              id: "chat.turnNavigator.userFallback",
+            }),
+          })
+        : EMPTY_SHARE_NAVIGATOR_ITEMS,
+    [intl, shareActive, shareRenderUnits],
   );
   const eligibleShareItems = useMemo(
-    () => shareItems.filter((item) => !item.isRunning),
-    [shareItems],
+    () =>
+      shareActive ? shareItems.filter((item) => !item.isRunning) : EMPTY_SHARE_NAVIGATOR_ITEMS,
+    [shareActive, shareItems],
   );
   const eligibleShareRowIds = useMemo(
-    () => new Set(eligibleShareItems.map((item) => item.rowId)),
-    [eligibleShareItems],
+    () =>
+      shareActive
+        ? new Set(eligibleShareItems.map((item) => item.rowId))
+        : EMPTY_ELIGIBLE_SHARE_ROW_IDS,
+    [eligibleShareItems, shareActive],
   );
   useEffect(() => {
     if (!sessionId || !shareActive) return;
@@ -720,24 +746,28 @@ export function SessionPane({
   const [sharePreflightVersion, setSharePreflightVersion] = useState(0);
   const selectedShareTurnFingerprints = useMemo(
     () =>
-      new Map(
-        selectedShareProductTurnIds.map((productTurnId) => [
-          productTurnId,
-          conversationShareTurnFingerprint(
-            snapshot?.rows.window ?? [],
-            productTurnId,
-            workspacePath,
-            {
-              workspaceKey: workspaceIdentity?.trim() || workspacePath,
-              remoteSessionId: remoteSessionId ?? "",
-              sessionId: sessionId ?? "",
-              revision: snapshot?.revision,
-              logEpoch: snapshot?.logEpoch,
-              capabilitiesFingerprint: sharePreflightMetaRef.current.capabilitiesFingerprint,
-            },
+      selectedShareProductTurnIds.length === 0
+        ? // 未选择任何 turn 时短路到共享空 Map：避免流式帧上为空选择反复新建 Map，
+          // 连带 sharePreflight 等下游 memo 因引用变化空转。
+          EMPTY_SHARE_TURN_FINGERPRINTS
+        : new Map(
+            selectedShareProductTurnIds.map((productTurnId) => [
+              productTurnId,
+              conversationShareTurnFingerprint(
+                snapshot?.rows.window ?? EMPTY_TIMELINE_ROWS,
+                productTurnId,
+                workspacePath,
+                {
+                  workspaceKey: workspaceIdentity?.trim() || workspacePath,
+                  remoteSessionId: remoteSessionId ?? "",
+                  sessionId: sessionId ?? "",
+                  revision: snapshot?.revision,
+                  logEpoch: snapshot?.logEpoch,
+                  capabilitiesFingerprint: sharePreflightMetaRef.current.capabilitiesFingerprint,
+                },
+              ),
+            ]),
           ),
-        ]),
-      ),
     [
       remoteSessionId,
       selectedShareProductTurnIds,
@@ -751,6 +781,7 @@ export function SessionPane({
     ],
   );
   const eligibleShareProductTurnIds = useMemo(() => {
+    if (!shareActive) return EMPTY_ELIGIBLE_SHARE_PRODUCT_TURN_IDS;
     const rowsById = new Map((snapshot?.rows.window ?? []).map((row) => [row.rowId, row]));
     const seen = new Set<string>();
     return eligibleShareItems.flatMap((item) => {
@@ -759,7 +790,7 @@ export function SessionPane({
       seen.add(productTurnId);
       return [productTurnId];
     });
-  }, [eligibleShareItems, snapshot?.rows.window]);
+  }, [eligibleShareItems, shareActive, snapshot?.rows.window]);
   const sharePreflightCacheRef = useRef(new Map<string, ConversationShareTurnPreflightResult>());
   // 传输类失败会被按 turn 缓存成阻断项，仅靠选择变化无法再次触发 RPC；
   // 重试 token 变化时清缓存并重新发起，避免一次网络抖动把用户卡死在选择阶段。
@@ -4736,8 +4767,12 @@ export function SessionPane({
               scrollToBottomActionRef={timelineScrollToBottomRef}
               scrollToQueryActionRef={timelineScrollToQueryRef}
               selectionPanelLayoutContainerRef={conversationLayoutContainerRef}
-              rows={timelineSnapshot?.rows.window ?? []}
-              pendingGuides={timelineSnapshot ? pendingGuideProjection?.pendingGuides : []}
+              rows={timelineSnapshot?.rows.window ?? EMPTY_TIMELINE_ROWS}
+              pendingGuides={
+                timelineSnapshot
+                  ? (pendingGuideProjection?.pendingGuides ?? EMPTY_PENDING_GUIDES)
+                  : EMPTY_PENDING_GUIDES
+              }
               apiRetry={timelineSnapshot?.control.apiRetry ?? null}
               totalCount={timelineSnapshot?.rows.totalCount ?? 0}
               sessionKey={sessionId ?? "draft"}

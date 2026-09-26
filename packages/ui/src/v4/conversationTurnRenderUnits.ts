@@ -1,3 +1,4 @@
+/* oxlint-disable eslint(max-lines) -- turn 投影的 materialize/keep/normalize 与按 turn 引用缓存必须同处一个纯函数闭环：缓存签名直接复用 draft/materialize 的类型与判定，拆文件会把这些契约复制一份。 */
 import type {
   AssistantTextRow,
   ConversationRow,
@@ -439,6 +440,25 @@ export function buildConversationTurnRenderUnits(
   rows: readonly ConversationRow[],
   options: BuildConversationTurnRenderUnitsOptions = {},
 ): ConversationTurnRenderUnit[] {
+  // 修复依据：每次全量 materialize 会为每个 turn 新建整套 unit/segment/flow 对象，
+  // 击穿 ConversationTurnGroup 的 memo，流式期间手机 CPU 被全窗重渲染打满。
+  // unit 是 (draft 行引用, 位置, sessionPhase, running 时的 nowMs) 的纯函数——
+  // 协议 apply 保证未触碰行引用不变，因此按 turnId 缓存上次产出，签名未变时原样复用。
+  // 槽位按「是否携带 nowMs」区分：Timeline（带）与 SessionPane/分享视图（不带）交替
+  // 调用时单槽会互相击穿；running unit 的产出依赖 nowMs，仅在其构建时 nowMs 一致时复用，
+  // 使每秒 tick 只重建 running turn（通常 1 个）而非整窗。
+  const cache = renderUnitsBuildCaches[options.nowMs === undefined ? 0 : 1];
+  if (cache.sessionPhase !== options.sessionPhase) {
+    // sessionPhase 参与 materialize/normalize，换档必须整槽作废，不能留下旧产出走快路径。
+    cache.sessionPhase = options.sessionPhase;
+    cache.rowsRef = null;
+    cache.output = null;
+    cache.entries.clear();
+  }
+  if (cache.output !== null && cache.rowsRef === rows && cache.nowMs === options.nowMs) {
+    return cache.output;
+  }
+
   const units: DraftTurnRenderUnit[] = [];
   const unitByTurnId = new Map<string, DraftTurnRenderUnit>();
 
@@ -471,11 +491,103 @@ export function buildConversationTurnRenderUnits(
     unit.assistantWorkRows.push(row);
   }
 
-  const materializedUnits = units.map((unit, index) =>
-    materializeDraftUnit(unit, index, units.length, options),
+  // 与原实现同构（materialize → shouldKeep → normalize）；materialize 换成「命中缓存
+  // 则复用上次 unit」。缓存里存的是 normalize 后的对象：normalize 只改写 isLastTurn/
+  // assistantHistoryDefaultOpen/末段 defaultOpen，这些字段它总会按新位置重算，
+  // 因此旧 normalize 结果可以安全地作为新一次 normalize 的输入（位置未变时早退保引用）。
+  const materializedUnits = units.map((unit, index) => {
+    const entry = cache.entries.get(unit.turnId);
+    // unitsTotal 只通过 isLastTurn（index === total-1）参与 materialize；非末位的 turn
+    // 在追加新 turn 前后 isLastTurn 恒为 false，内容不变，无需因窗口 turn 数变化而重建。
+    const entryWasLastDraft = entry !== undefined && entry.draftIndex === entry.unitsTotal - 1;
+    if (
+      entry &&
+      entry.draftIndex === index &&
+      entryWasLastDraft === (index === units.length - 1) &&
+      entry.header === unit.header &&
+      // running unit 的 durationMs 由 nowMs 派生，仅在构建时 nowMs 相同的情况下可复用。
+      (!entry.unit.isRunning || cache.nowMs === options.nowMs) &&
+      sameRowReferences(entry.orderedRows, unit.orderedRows)
+    ) {
+      return entry.unit;
+    }
+    return materializeDraftUnit(unit, index, units.length, options);
+  });
+  const keptDraftIndexes: number[] = [];
+  for (let index = 0; index < materializedUnits.length; index += 1) {
+    if (shouldKeepRenderUnit(materializedUnits[index]!)) keptDraftIndexes.push(index);
+  }
+  const keptIndexByDraftIndex = new Map(
+    keptDraftIndexes.map((draftIndex, keptIndex) => [draftIndex, keptIndex]),
   );
-  const keptUnits = materializedUnits.filter(shouldKeepRenderUnit);
-  return keptUnits.map((unit, index) =>
-    normalizeRenderUnitPosition(unit, index, keptUnits.length, options),
+  const output = keptDraftIndexes.map((draftIndex, keptIndex) =>
+    normalizeRenderUnitPosition(
+      materializedUnits[draftIndex]!,
+      keptIndex,
+      keptDraftIndexes.length,
+      options,
+    ),
   );
+
+  for (let index = 0; index < units.length; index += 1) {
+    const draft = units[index]!;
+    const keptIndex = keptIndexByDraftIndex.get(index);
+    cache.entries.set(draft.turnId, {
+      header: draft.header,
+      orderedRows: draft.orderedRows,
+      draftIndex: index,
+      unitsTotal: units.length,
+      // 优先存 normalize 后的最终 unit：下一次同位置构建可整对象复用（含引用）。
+      unit: keptIndex === undefined ? materializedUnits[index]! : output[keptIndex]!,
+    });
+  }
+  cache.rowsRef = rows;
+  cache.nowMs = options.nowMs;
+  cache.output = output;
+  return output;
 }
+
+/** 逐元素比较行引用（顺序与长度也参与判定），未变即视为该 turn 输入未变。 */
+function sameRowReferences(
+  cached: readonly ConversationRow[],
+  next: readonly ConversationRow[],
+): boolean {
+  if (cached.length !== next.length) return false;
+  for (let index = 0; index < cached.length; index += 1) {
+    if (cached[index] !== next[index]) return false;
+  }
+  return true;
+}
+
+interface RenderUnitsBuildCacheEntry {
+  header: TurnHeaderRow | undefined;
+  orderedRows: readonly ConversationRow[];
+  draftIndex: number;
+  unitsTotal: number;
+  /** 上次产出（normalize 后）；复用条件见 buildConversationTurnRenderUnits 注释。 */
+  unit: ConversationTurnRenderUnit;
+}
+
+interface RenderUnitsBuildCache {
+  rowsRef: readonly ConversationRow[] | null;
+  sessionPhase: SessionPhase | undefined;
+  nowMs: number | undefined;
+  entries: Map<string, RenderUnitsBuildCacheEntry>;
+  output: ConversationTurnRenderUnit[] | null;
+}
+
+function createRenderUnitsBuildCache(): RenderUnitsBuildCache {
+  return {
+    rowsRef: null,
+    sessionPhase: undefined,
+    nowMs: undefined,
+    entries: new Map(),
+    output: null,
+  };
+}
+
+// 模块级双槽缓存：构建是纯函数，缓存对调用方不可见，仅用于引用复用。
+const renderUnitsBuildCaches: readonly [RenderUnitsBuildCache, RenderUnitsBuildCache] = [
+  createRenderUnitsBuildCache(),
+  createRenderUnitsBuildCache(),
+];

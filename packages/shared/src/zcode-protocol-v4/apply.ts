@@ -9,7 +9,8 @@ import type { StreamablePath } from "./core.js";
 import { applyWorkflowRunRemoved, applyWorkflowRunUpdated } from "./workflow-runs-delta.js";
 
 /**
- * 仅供服务端在未发布的候选快照内批量归约使用。
+ * 仅供服务端在未发布的候选快照内批量归约使用（applyConversationDeltas 的批内
+ * 归约同样走这条隔离边界，见该函数注释）。
  *
  * 冷恢复逐条调用不可变 apply 时，每次 append/upsert 都复制随历史增长的
  * rows.window，并再次线性查找 rowId，长会话因此退化为 O(N²)。候选快照尚未对外可见，
@@ -134,16 +135,64 @@ export function applyConversationDelta(
   }
 }
 
-/** 按序应用一串 delta。 */
+/**
+ * 按序应用一串 delta。
+ *
+ * 修复依据：逐条调用不可变 apply 会让一帧内每条 delta 都复制一次随历史增长的
+ * rows.window 并线性查找目标行（长会话 O(N²)，手机端流式帧直接打满 CPU）。这里改为
+ * 在函数内创建未发布的 mutable accumulator（窗口只复制一次、rowId→index 增量索引），
+ * 原地归约整批后一次性产出新快照；accumulator 不跨调用暴露，满足其隔离边界。
+ * 引用语义与逐条不可变 apply 保持等价：未触碰的 row 引用不变；本批未改动任何行时
+ * rows/window 复用输入引用；全部 no-op 时原样返回输入快照。
+ */
 export function applyConversationDeltas(
   snapshot: ConversationSnapshot,
   deltas: readonly ConversationDelta[],
 ): ConversationSnapshot {
-  let current = snapshot;
+  if (deltas.length === 0) return snapshot;
+  const accumulator = createMutableConversationSnapshotAccumulator(snapshot);
+  let rowsChanged = false;
+  let stateChanged = false;
   for (const delta of deltas) {
-    current = applyConversationDelta(current, delta);
+    // 先按 mutable 实现的 no-op 条件预判是否真的会改动 rows，再决定是否标记；
+    // 判定与 applyConversationDeltaMutable 内部分支一一对应，语义不会走散。
+    switch (delta.op) {
+      case "row.appended":
+        rowsChanged = true;
+        break;
+      case "row.upserted":
+        // 未加载 rowId = no-op（与不可变 apply 相同），不标记 rows 变化。
+        if (!accumulator.rowIndexById.has(delta.row.rowId)) continue;
+        rowsChanged = true;
+        break;
+      case "row.removed":
+        // 与不可变 filter 等价：窗口内没有 rowId >= fromRowId 的行时整条 no-op
+        // （此时 removed=0 且 fromRowId > firstRowId，totalCount/firstRowId 均不变）。
+        if (!accumulator.snapshot.rows.window.some((row) => row.rowId >= delta.fromRowId)) {
+          continue;
+        }
+        rowsChanged = true;
+        break;
+      case "row.delta": {
+        const index = accumulator.rowIndexById.get(delta.rowId);
+        if (index === undefined || accumulator.snapshot.rows.window[index] === undefined) {
+          continue;
+        }
+        rowsChanged = true;
+        break;
+      }
+      default:
+        stateChanged = true;
+        break;
+    }
+    applyConversationDeltaMutable(accumulator, delta);
   }
-  return current;
+  if (!rowsChanged && !stateChanged) return snapshot;
+  if (!rowsChanged) {
+    // 本批只动了顶层状态键：与逐条不可变 apply 一致，rows（含 window 数组）保持输入引用。
+    return { ...accumulator.snapshot, rows: snapshot.rows };
+  }
+  return accumulator.snapshot;
 }
 
 /**
