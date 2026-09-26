@@ -17,7 +17,6 @@ import {
   navigateToMobileChatTab,
   requestMobileRemoteWorkspace,
 } from "@/v4/mobileRemoteShell.js";
-import { V4ChatPane } from "@/v4/V4ChatPane.js";
 import { V4WorkspaceChatArea } from "@/v4/V4WorkspaceChatArea.js";
 import {
   V4SplitPaneEntryProvider,

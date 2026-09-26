@@ -3,15 +3,20 @@
 // snapshot rows 里最后一个 assistant 轮的 ToolCallRow 适配回旧 TaskChatMessage 形态，
 // 复用 treemappingActivity 的既有解析规则，不复活 zcodeChatMessages。
 //
-// TreemappingPane 挂在 side pane（V4ConversationProvider 之外），因此自持一条
-// SessionDataLayer；pane 当前默认从侧边栏隐藏（workspaceSidePane sanitize 过滤
-// treemapping tab），该订阅只在 pane 真实挂载时才会建立。
+// TreemappingPane 挂在 side pane（V4ConversationProvider 之外），因此需要自持数据层；
+// 但连接本身从 workspaceConnectionRegistry 租用（refCount + keep-warm + 换代），
+// 不再直接 createAgentConversationTransport——那会与主 workspace/pane 侧的同
+// workspace 连接并行，同 topic 帧流量与订阅数翻倍。pane 当前默认从侧边栏隐藏
+// （workspaceSidePane sanitize 过滤 treemapping tab），该订阅只在 pane 真实挂载时才会建立。
 import { useEffect, useMemo, useState } from "react";
 import type { ConversationRow, ToolCallRow } from "@zcode/shared/zcode-protocol-v4";
 import type { TaskChatMessage } from "@/lib/taskChatMessageTypes.js";
 import { useServices } from "@/hooks/useServices.js";
-import { createAgentConversationTransport } from "@/v4/agentConversationTransport.js";
-import { SessionDataLayer, type SessionLease } from "@/v4/sessionDataLayer.js";
+import {
+  acquireWorkspaceConnection,
+  type WorkspaceConnectionLease,
+} from "@/v4/workspaceConnectionRegistry.js";
+import type { SessionLease } from "@/v4/sessionDataLayer.js";
 import { useConversationProjection } from "@/v4/useConversationProjection.js";
 import { toolCallRowToLegacyNode } from "@/v4/toolCallRowAdapter.js";
 
@@ -65,19 +70,26 @@ export function useTreemappingConversationMessage(params: {
 }): TaskChatMessage | null {
   const { sessionId, workspacePath, workspaceIdentity } = params;
   const { zcodeAgentService } = useServices();
-  const layer = useMemo(
+  // 从 registry 租用共享连接（本 hook 走 base services，endpoint 固定 __base__）：
+  // 与主 workspace/pane 侧同 workspaceKey 的消费者复用同一条 transport + SessionDataLayer，
+  // 卸载时 release 释放 refCount，由 registry 决定 keep-warm/dispose——不再自建自毁。
+  const connection = useMemo<WorkspaceConnectionLease>(
     () =>
-      new SessionDataLayer({
-        transport: createAgentConversationTransport(zcodeAgentService, {
+      acquireWorkspaceConnection(
+        {
           workspacePath,
-          workspaceIdentity,
-        }),
-      }),
+          ...(workspaceIdentity ? { workspaceIdentity } : {}),
+        },
+        zcodeAgentService,
+      ),
     [zcodeAgentService, workspacePath, workspaceIdentity],
   );
   useEffect(() => {
-    return () => layer.dispose();
-  }, [layer]);
+    return () => {
+      connection.release();
+    };
+  }, [connection]);
+  const layer = connection.layer;
 
   const [lease, setLease] = useState<SessionLease | null>(null);
   useEffect(() => {

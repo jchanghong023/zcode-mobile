@@ -34,7 +34,6 @@ import type { IServiceAccessor } from "@zcode/services";
 import { ServiceProvider } from "@/hooks/useServices.js";
 import { usePlatform } from "@/hooks/usePlatform.js";
 import { useWorkspaceServicesResolution } from "@/hooks/useWorkspaceServices.js";
-import { createAgentConversationTransport } from "@/v4/agentConversationTransport.js";
 import type { ConversationAttachmentReadParams, ConversationTransport } from "@/v4/transport.js";
 import type { PaneWorkspaceScope } from "@/v4/paneLayoutStore.js";
 import { SessionDataLayer } from "@/v4/sessionDataLayer.js";
@@ -119,48 +118,59 @@ function ReadyV4ConversationProvider({
 }) {
   const { zcodeAgentService } = services;
   const platform = usePlatform();
+  // 原实现在这里直接 createAgentConversationTransport + new SessionDataLayer，绕过
+  // workspaceConnectionRegistry 的 acquireWorkspaceConnection（refCount + keep-warm +
+  // agentService 换代）：同一 workspace 与 pane 侧各持一条 transport 时，同 topic 帧
+  // 流量与订阅数会翻倍。统一从 registry 租用连接；生命周期（release 释放 refCount、
+  // 末位 keep-warm 后 dispose）与 ReadyV4PaneConversationProvider 同一路径。
   const bundle = useMemo(() => {
-    const transport = createAgentConversationTransport(zcodeAgentService, {
-      workspacePath,
-      workspaceIdentity,
-      // 主 workspace resolver 已识别远端 endpoint，但这里曾丢弃
-      // remoteSessionId，导致远端绝对路径被交给本机 zcode-media。仅本地 endpoint 注入转换器。
-      ...(remoteSessionId === null && platform.createLocalMediaPreviewUrl
-        ? { createLocalMediaPreviewUrl: platform.createLocalMediaPreviewUrl }
-        : {}),
-    });
-    const layer = new SessionDataLayer({ transport });
+    const lease = acquireWorkspaceConnection(
+      {
+        workspacePath,
+        ...(workspaceIdentity ? { workspaceIdentity } : {}),
+        ...(remoteSessionId !== null ? { remoteSessionId } : {}),
+      },
+      zcodeAgentService,
+      // 主 workspace resolver 已识别远端 endpoint；仅本地 endpoint 注入媒体转换器。
+      remoteSessionId === null && platform.createLocalMediaPreviewUrl
+        ? platform.createLocalMediaPreviewUrl
+        : undefined,
+    );
+    const transport = lease.transport;
     return {
-      layer,
-      sendCommand: (envelope: CommandEnvelope) => transport.sendCommand(envelope),
-      fileChanges: (params: V4ConversationFileChangesParams) => transport.fileChanges(params),
-      fileRewindPreview: (params: V4ConversationFileRewindPreviewParams) =>
-        transport.fileRewindPreview(params),
-      workflowRunEvents: (params: V4ConversationWorkflowRunEventsParams) =>
-        transport.workflowRunEvents(params),
-      workflowRunArtifacts: (params: V4ConversationWorkflowRunArtifactsParams) =>
-        transport.workflowRunArtifacts(params),
-      workflowRunArtifactData: (params: V4ConversationWorkflowRunArtifactDataParams) =>
-        transport.workflowRunArtifactData(params),
-      workflowRunArtifactRead: (params: V4ConversationWorkflowRunArtifactReadParams) =>
-        transport.workflowRunArtifactRead(params),
-      workflowRunWorkspace: (params: V4ConversationWorkflowRunWorkspaceParams) =>
-        transport.workflowRunWorkspace(params),
-      workflowRunNodeResult: (params: V4ConversationWorkflowRunNodeResultParams) =>
-        transport.workflowRunNodeResult(params),
-      workflowRuns: (params: V4ConversationWorkflowRunsParams) => transport.workflowRuns(params),
-      attachmentPut: (params: V4AttachmentPutParams, options?: AttachmentUploadOptions) =>
-        transport.attachmentPut(params, options),
-      attachmentRead: (params) => transport.attachmentRead(params),
-      attachmentReadRange: (params) => transport.attachmentReadRange(params),
-      onRuntimeRestart: (listener: () => void) => transport.onRuntimeRestart(listener),
-      ...(transport.onRuntimeLifecycle
-        ? {
-            onRuntimeLifecycle: (listener: (state: "available" | "unavailable") => void) =>
-              transport.onRuntimeLifecycle?.(listener) ?? (() => {}),
-          }
-        : {}),
-    } satisfies V4ConversationContextValue;
+      lease,
+      value: {
+        layer: lease.layer,
+        sendCommand: (envelope: CommandEnvelope) => transport.sendCommand(envelope),
+        fileChanges: (params: V4ConversationFileChangesParams) => transport.fileChanges(params),
+        fileRewindPreview: (params: V4ConversationFileRewindPreviewParams) =>
+          transport.fileRewindPreview(params),
+        workflowRunEvents: (params: V4ConversationWorkflowRunEventsParams) =>
+          transport.workflowRunEvents(params),
+        workflowRunArtifacts: (params: V4ConversationWorkflowRunArtifactsParams) =>
+          transport.workflowRunArtifacts(params),
+        workflowRunArtifactData: (params: V4ConversationWorkflowRunArtifactDataParams) =>
+          transport.workflowRunArtifactData(params),
+        workflowRunArtifactRead: (params: V4ConversationWorkflowRunArtifactReadParams) =>
+          transport.workflowRunArtifactRead(params),
+        workflowRunWorkspace: (params: V4ConversationWorkflowRunWorkspaceParams) =>
+          transport.workflowRunWorkspace(params),
+        workflowRunNodeResult: (params: V4ConversationWorkflowRunNodeResultParams) =>
+          transport.workflowRunNodeResult(params),
+        workflowRuns: (params: V4ConversationWorkflowRunsParams) => transport.workflowRuns(params),
+        attachmentPut: (params: V4AttachmentPutParams, options?: AttachmentUploadOptions) =>
+          transport.attachmentPut(params, options),
+        attachmentRead: (params) => transport.attachmentRead(params),
+        attachmentReadRange: (params) => transport.attachmentReadRange(params),
+        onRuntimeRestart: (listener: () => void) => transport.onRuntimeRestart(listener),
+        ...(transport.onRuntimeLifecycle
+          ? {
+              onRuntimeLifecycle: (listener: (state: "available" | "unavailable") => void) =>
+                transport.onRuntimeLifecycle?.(listener) ?? (() => {}),
+            }
+          : {}),
+      } satisfies V4ConversationContextValue,
+    };
   }, [
     platform.createLocalMediaPreviewUrl,
     remoteSessionId,
@@ -169,15 +179,23 @@ function ReadyV4ConversationProvider({
     zcodeAgentService,
   ]);
 
+  useLayoutEffect(() => {
+    // acquire 发生在 render，只负责稳定租约；远程 proxy 换代必须在 commit 阶段激活，
+    // 避免渲染阶段同步 replace 触发外部 store 更新（与 ReadyV4PaneConversationProvider 同因）。
+    bundle.lease.activateRemoteService();
+  }, [bundle]);
+
   useEffect(() => {
     return () => {
-      bundle.layer.dispose();
+      bundle.lease.release();
     };
   }, [bundle]);
 
   return (
     <ServiceProvider services={services}>
-      <V4ConversationContext.Provider value={bundle}>{children}</V4ConversationContext.Provider>
+      <V4ConversationContext.Provider value={bundle.value}>
+        {children}
+      </V4ConversationContext.Provider>
     </ServiceProvider>
   );
 }

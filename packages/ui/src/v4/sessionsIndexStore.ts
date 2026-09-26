@@ -5,7 +5,6 @@
 import {
   isDeterministicContentFault,
   PROTOCOL_V4_LIMITS,
-  SUBSCRIPTION_CONTENT_REJECTED,
   type SessionSummary,
   type SessionsIndexTopicFrame,
   type TopicFrameDeliveryKind,
@@ -14,31 +13,45 @@ import { isZCodeFileLockTimeoutError } from "@zcode/shared";
 import { ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE } from "@zcode/services";
 import { logger } from "@/logger.js";
 import type { SessionsIndexTransport } from "@/v4/agentSessionsIndexTransport.js";
+import {
+  classifyDeltaContinuity,
+  ERROR_RECOVERY_RETRY_DELAYS_MS,
+  errorRecoveryRetryDelayMs,
+  isSubscriptionNotOwnedErrorMessage,
+  readDocumentVisibilityState,
+  resolveSubscriptionVisibility,
+  runtimeRestartReconnectDelayMs,
+  TopicSubscriptionRecoveryMachine,
+  transientSubscribeRetryDelayMs,
+  type TopicRecoveryDecision,
+  type TopicResyncErrorKind,
+} from "@/v4/topicSubscriptionRecovery.js";
 
+/**
+ * 对外投影状态。`sessions` Map 不在快照里：原实现每条 delta 都 `new Map(current.sessions)`
+ * 全量拷贝（O(n)），活跃 workspace 的 conflated delta 每秒多条时拷贝被反复放大。现改为
+ * store 内部持有唯一 mutable Map（原地 upsert/remove），对外只暴露：
+ * - getState()：不可变小对象（引用随内容版本变化，字段读取 O(1)）；
+ * - getSessions()：脏标记缓存的有序列表（内容版本不变则引用稳定）。
+ */
 interface SessionsIndexState {
   /** workspaceId → 已知；null = 尚无 snapshot。 */
   workspaceId: string | null;
   logEpoch: string | null;
   /** 帧区间水位（= 最近一帧 toSeq）。 */
   seq: number;
-  /** 会话摘要，按 sessionId 索引（conflated）。 */
-  sessions: Map<string, SessionSummary>;
+  /** sessions 内容版本：每次 upsert/remove/清空 +1（排序缓存的脏标记）。 */
+  sessionsVersion: number;
 }
 
 const EMPTY_SESSIONS_INDEX_STATE: SessionsIndexState = {
   workspaceId: null,
   logEpoch: null,
   seq: 0,
-  sessions: new Map(),
+  sessionsVersion: 0,
 };
 
 export type SessionsIndexStoreStatus = "idle" | "dormant" | "connecting" | "live" | "error";
-
-const RUNTIME_RESTART_RECONNECT_BASE_DELAY_MS = 100;
-const RUNTIME_RESTART_RECONNECT_MAX_DELAY_MS = 5_000;
-const RUNTIME_RESTART_BURST_RESET_MS = 30_000;
-const TRANSIENT_SUBSCRIBE_RETRY_DELAYS_MS = [250, 1_000, 3_000] as const;
-const ERROR_RECOVERY_RETRY_DELAYS_MS = [5_000, 15_000, 60_000] as const;
 
 function isTransientSubscribeError(error: unknown): boolean {
   if (isZCodeFileLockTimeoutError(error)) {
@@ -84,65 +97,21 @@ async function unsubscribeIgnoringFailure(
   }
 }
 
-interface ApplySessionsIndexResult {
-  state: SessionsIndexState;
-  /** true = 帧区间断档（fromSeq 与水位不衔接），调用方应重订阅。 */
-  gap: boolean;
-}
-
-/** 纯 apply：snapshot 全量替换；deltas 仅在衔接时逐条 upsert/remove。 */
-export function applySessionsIndexFrame(
-  current: SessionsIndexState,
-  frame: SessionsIndexTopicFrame,
-): ApplySessionsIndexResult {
-  if (frame.payload.kind === "snapshot") {
-    const snapshot = frame.payload.snapshot;
-    const sessions = new Map<string, SessionSummary>();
-    for (const session of snapshot.sessions) {
-      sessions.set(session.sessionId, session);
-    }
-    return {
-      gap: false,
-      state: {
-        workspaceId: snapshot.workspaceId,
-        logEpoch: snapshot.logEpoch,
-        seq: frame.toSeq,
-        sessions,
-      },
-    };
-  }
-  if (frame.toSeq <= current.seq) {
-    return { state: current, gap: false };
-  }
-  // deltas：区间必须衔接（fromSeq === 当前水位），否则断档。
-  if (frame.fromSeq !== current.seq) {
-    return { state: current, gap: true };
-  }
-  const sessions = new Map(current.sessions);
-  for (const delta of frame.payload.deltas) {
-    if (delta.op === "session.upserted") {
-      sessions.set(delta.session.sessionId, delta.session);
-    } else {
-      sessions.delete(delta.sessionId);
-    }
-  }
-  return {
-    gap: false,
-    state: { ...current, seq: frame.toSeq, sessions },
-  };
-}
-
 /**
  * useSyncExternalStore 兼容的只读 store：subscribe + getState 返回稳定引用。
- * 状态本体与纯 applyFrame 可独立单测；传输绑定（connect/handleFrame/close）
- * 负责订阅生命周期与断档重订阅。
+ * 传输绑定（connect/handleFrame/close）负责订阅生命周期与断档重订阅；
+ * same-sub recovery 的决策（gap→resume、升级 forceSnapshot、内容失败终态）收敛在
+ * topicSubscriptionRecovery（与 ConversationProjectionStore 共享同一状态机）。
  */
 export class SessionsIndexStore {
   private state: SessionsIndexState = EMPTY_SESSIONS_INDEX_STATE;
+  /** 唯一的会话摘要索引（内部 mutable；对外经 getSessions() 读有序快照）。 */
+  private readonly sessionsById = new Map<string, SessionSummary>();
   private readonly listeners = new Set<() => void>();
-  /** 缓存的有序列表（getSessions 稳定引用，避免每次 new array 触发重渲染）。 */
+  /** 排序结果缓存（引用稳定）；sessionsVersion 变化才重排，避免每帧 O(n log n)。 */
   private cachedList: SessionSummary[] | null = null;
-  // 传输绑定（可选：纯 applyFrame 单测不需要）。
+  private cachedListVersion = -1;
+  // 传输绑定（可选：无 transport 的纯投影用法不需要）。
   private transport: SessionsIndexTransport | null = null;
   private frameUnsub: (() => void) | null = null;
   private faultUnsub: (() => void) | null = null;
@@ -151,19 +120,9 @@ export class SessionsIndexStore {
   private subscriptionId: string | null = null;
   private awaitingInitial: { subscriptionId: string; mode: "snapshot" | "resume" } | null = null;
   private subscriptionHasAppliedBase = false;
-  private recovery: {
-    subscriptionId: string;
-    requestInFlight: boolean;
-    ackReceived: boolean;
-    validFrameSeen: boolean;
-    upgradePending: boolean;
-    ackMode: "snapshot" | "resume" | null;
-    forceSnapshot: boolean;
-    postRecoveryGapPending: boolean;
-    frameDeadline: ReturnType<typeof setTimeout> | null;
-    /** 本次 flight 是为内容确定性失败发起的：终态用 contentRejected，且不再无限退避重订阅。 */
-    contentFault: boolean;
-  } | null = null;
+  /** same-sub recovery 决策机（共享实现）；deadline 定时器归本 store。 */
+  private readonly recoveryMachine = new TopicSubscriptionRecoveryMachine();
+  private recoveryDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
   private status: SessionsIndexStoreStatus = "idle";
   private generation = 0;
   private closed = false;
@@ -237,7 +196,9 @@ export class SessionsIndexStore {
         ? undefined
         : { logEpoch: this.state.logEpoch, seq: this.state.seq };
     try {
-      const result = await transport.subscribe(base ? { base } : {});
+      // QoS hint 只在订阅发起时取值（不做运行时重订阅/升降级）。
+      const visibility = resolveSubscriptionVisibility(readDocumentVisibilityState());
+      const result = await transport.subscribe(base ? { base, visibility } : { visibility });
       if (generation !== this.generation || this.closed) {
         void unsubscribeIgnoringFailure(transport, result.ack.subscriptionId);
         return;
@@ -286,11 +247,12 @@ export class SessionsIndexStore {
         return;
       }
       const retryAttempt = options.subscribeRetryAttempt ?? 0;
-      const retryDelay = TRANSIENT_SUBSCRIBE_RETRY_DELAYS_MS[retryAttempt];
-      if (isTransientSubscribeError(error) && retryDelay !== undefined) {
+      const retryDelay = transientSubscribeRetryDelayMs(retryAttempt);
+      if (isTransientSubscribeError(error) && retryDelay !== null) {
         // Host 冷启动时 provider registry 的配置锁可能短暂冲突。若把
         // 首次 subscribe 失败永久定格为 error，聚合层随即发布空列表并显示“还没有对话”。
         // 瞬时文件锁错误保持 hydrating，用有界退避重订阅；已有 snapshot 也继续保留。
+        // （退避表与 conversation 的 runtime 回收重订共用 topicSubscriptionRecovery。）
         this.status = "connecting";
         logger.warn(`[v4-sessions-index] subscribe 瞬时失败，${retryDelay}ms 后重试: ${message}`);
         this.subscribeRetryTimer = setTimeout(() => {
@@ -357,15 +319,20 @@ export class SessionsIndexStore {
     if (initial || (deliveryKind === "recovery" && awaitingInitial)) {
       this.awaitingInitial = null;
     }
-    if (deliveryKind === "online" && this.recovery && frame.payload.kind === "snapshot") {
+    if (
+      deliveryKind === "online" &&
+      this.recoveryMachine.active &&
+      frame.payload.kind === "snapshot"
+    ) {
       const gap = this.applyFrame(frame);
       if (!gap) this.subscriptionHasAppliedBase = true;
       return;
     }
-    if (deliveryKind === "online" && this.recovery) {
-      if (frame.toSeq > this.state.seq) {
-        this.recovery.postRecoveryGapPending ||= this.recovery.validFrameSeen;
-      }
+    if (deliveryKind === "online" && this.recoveryMachine.active) {
+      this.recoveryMachine.onOnlineFrameDuringFlight(
+        frame.payload.kind,
+        frame.toSeq > this.state.seq,
+      );
       return;
     }
     if (frame.payload.kind === "deltas" && !this.subscriptionHasAppliedBase) {
@@ -404,72 +371,71 @@ export class SessionsIndexStore {
       this.requestRecovery(true, { contentFault: true });
       return;
     }
-    if (deliveryKind === "online" && this.recovery) {
-      this.recovery.postRecoveryGapPending ||= this.recovery.validFrameSeen;
+    if (deliveryKind === "online" && this.recoveryMachine.active) {
+      this.recoveryMachine.onOnlineFrameDuringFlight("deltas", true);
       return;
     }
     this.requestRecovery(
-      deliveryKind === "recovery" || (deliveryKind === undefined && this.recovery !== null),
+      deliveryKind === "recovery" || (deliveryKind === undefined && this.recoveryMachine.active),
     );
   }
 
   private requestRecovery(recoveryEvent = false, options: { contentFault?: boolean } = {}): void {
-    const transport = this.transport;
     const subscriptionId = this.subscriptionId;
-    if (this.closed || !transport || !subscriptionId) return;
-    const contentFault = options.contentFault === true;
-    const existing = this.recovery;
-    if (existing) {
-      // 一旦本次 flight 出现过内容失败，终态就归内容失败：后续瞬态 fault 不该把它洗白。
-      if (contentFault) existing.contentFault = true;
-      if (!recoveryEvent) return;
-      if (existing.forceSnapshot) {
-        this.failRecovery("fault.subscription.recoveryFailed");
-        return;
-      }
-      if (existing.requestInFlight || !existing.ackReceived) {
-        existing.upgradePending = true;
-        return;
-      }
-      if (existing.ackMode === "resume") this.issueRecovery(existing, true);
-      else this.failRecovery("fault.subscription.recoveryFailed");
-      return;
-    }
-    const recovery = {
-      subscriptionId,
-      requestInFlight: false,
-      ackReceived: false,
-      validFrameSeen: false,
-      upgradePending: false,
-      ackMode: null as "snapshot" | "resume" | null,
-      forceSnapshot: false,
-      postRecoveryGapPending: false,
-      frameDeadline: null,
-      contentFault,
-    };
-    this.recovery = recovery;
-    // 内容失败跳过 resume 档直接强制 snapshot；瞬态失败仍按原阶梯先试 resume。
-    this.issueRecovery(recovery, contentFault);
+    if (this.closed || !this.transport || !subscriptionId) return;
+    this.applyRecoveryDecision(
+      this.recoveryMachine.requestRecovery({
+        subscriptionId,
+        recoveryEvent,
+        contentFault: options.contentFault === true,
+      }),
+    );
   }
 
-  private issueRecovery(
-    recovery: NonNullable<SessionsIndexStore["recovery"]>,
-    forceSnapshot: boolean,
-  ): void {
+  /** 执行状态机决策：resync/connect/终态写入归 store，决策（含内容终态 code）归机器。 */
+  private applyRecoveryDecision(decision: TopicRecoveryDecision): void {
+    switch (decision.kind) {
+      case "resync":
+        this.executeRecoveryResync(decision.forceSnapshot);
+        break;
+      case "freshSubscribe": {
+        // 与 conversationProjectionStore 同因（线上事件）：notOwned 是 ownership 状态
+        // 分歧的确定性失效而非瞬态故障，停在 error 会让会话列表永久卡死。携当前水位
+        // fresh subscribe 由服务端裁决 resume/snapshot，完成自愈；仅对 notOwned 特判，
+        // 避免瞬态错误引发重连风暴。
+        const transport = this.transport;
+        if (transport) void this.connect(transport);
+        break;
+      }
+      case "runtimeUnavailable":
+        this.handleRuntimeUnavailable();
+        break;
+      case "resyncFailed":
+        this.failAndScheduleRecovery(`resync:${decision.message}`);
+        break;
+      case "failClosed":
+        this.failAndScheduleRecovery(decision.code, { scheduleRetry: !decision.contentFault });
+        break;
+      case "none":
+        break;
+    }
+    this.syncRecoveryDeadline();
+  }
+
+  /** 发出/升级 same-sub resync（原 issueRecovery 的 IO 部分）。 */
+  private executeRecoveryResync(forceSnapshot: boolean): void {
     const transport = this.transport;
-    if (!transport) return;
-    this.clearRecoveryDeadline(recovery);
+    const subscriptionId = this.subscriptionId;
+    if (!transport || !subscriptionId) {
+      this.discardRecovery();
+      return;
+    }
+    // 未建立 applied base 的 flight 不得带水位，必须全量。
     const effectiveForceSnapshot = forceSnapshot || !this.subscriptionHasAppliedBase;
-    recovery.requestInFlight = true;
-    recovery.ackReceived = false;
-    recovery.ackMode = null;
-    recovery.validFrameSeen = false;
-    recovery.upgradePending = false;
-    recovery.forceSnapshot = effectiveForceSnapshot;
-    recovery.postRecoveryGapPending = false;
+    const token = this.recoveryMachine.onResyncIssued(effectiveForceSnapshot);
     void transport
       .resync({
-        subscriptionId: recovery.subscriptionId,
+        subscriptionId,
         base:
           !this.subscriptionHasAppliedBase || this.state.logEpoch === null
             ? null
@@ -477,80 +443,50 @@ export class SessionsIndexStore {
         ...(effectiveForceSnapshot ? { forceSnapshot: true } : {}),
       })
       .then((result) => {
-        if (this.closed || this.recovery !== recovery) return;
-        if (result.ack.subscriptionId !== recovery.subscriptionId) {
+        if (this.closed || !this.recoveryMachine.isActiveToken(token)) return;
+        if (result.ack.subscriptionId !== subscriptionId) {
           throw new Error("fault.subscription.resyncGenerationMismatch");
         }
-        recovery.requestInFlight = false;
-        recovery.ackReceived = true;
-        recovery.ackMode = result.ack.mode;
-        this.settleRecovery(recovery);
+        this.applyRecoveryDecision(this.recoveryMachine.onResyncAck(result.ack.mode));
       })
       .catch((error) => {
-        if (this.closed || this.recovery !== recovery) return;
-        this.clearRecoveryDeadline(recovery);
-        this.recovery = null;
+        if (this.closed || !this.recoveryMachine.isActiveToken(token)) return;
         const message = error instanceof Error ? error.message : String(error);
         logger.warn(`[v4-sessions-index] resync 失败: ${message}`);
-        if (isRuntimeUnavailableError(error)) {
-          this.handleRuntimeUnavailable();
-          return;
-        }
-        if (message.includes("fault.subscription.notOwned") && this.transport) {
-          // 与 conversationProjectionStore.issueRecovery 同因（线上事件）：
-          // notOwned 是 ownership 状态分歧的确定性失效而非瞬态故障，停在 error 会让
-          // 会话列表永久卡死。携当前水位 fresh subscribe 由服务端裁决 resume/snapshot，
-          // 完成自愈。仅对 notOwned 特判，避免瞬态错误引发重连风暴。
-          void this.connect(this.transport);
-          return;
-        }
-        this.failAndScheduleRecovery(`resync:${message}`);
+        const kind: TopicResyncErrorKind = isRuntimeUnavailableError(error)
+          ? "runtimeUnavailable"
+          : isSubscriptionNotOwnedErrorMessage(message)
+            ? "notOwned"
+            : "transient";
+        this.applyRecoveryDecision(this.recoveryMachine.onResyncError(kind, message));
       });
   }
 
   private markRecoveryFrameSeen(): void {
-    const recovery = this.recovery;
-    if (!recovery) return;
-    recovery.validFrameSeen = true;
-    this.settleRecovery(recovery);
+    if (!this.recoveryMachine.active) return;
+    this.applyRecoveryDecision(this.recoveryMachine.onRecoveryFrameSeen());
   }
 
-  private settleRecovery(recovery: NonNullable<SessionsIndexStore["recovery"]>): void {
-    if (this.recovery !== recovery || !recovery.ackReceived || recovery.requestInFlight) return;
-    if (recovery.upgradePending) {
-      this.clearRecoveryDeadline(recovery);
-      if (!recovery.forceSnapshot && recovery.ackMode === "resume") {
-        this.issueRecovery(recovery, true);
-      } else {
-        this.failRecovery("fault.subscription.recoveryFailed");
+  /** 机器的 deadlineArmed 与本地定时器保持同步（定器归 store，机器保持纯函数）。 */
+  private syncRecoveryDeadline(): void {
+    if (this.recoveryMachine.deadlineArmed) {
+      if (this.recoveryDeadlineTimer === null) {
+        this.recoveryDeadlineTimer = setTimeout(() => {
+          this.recoveryDeadlineTimer = null;
+          this.applyRecoveryDecision(this.recoveryMachine.onFrameDeadlineElapsed());
+        }, PROTOCOL_V4_LIMITS.logicalFrameAssemblyTimeoutMs);
       }
       return;
     }
-    if (recovery.validFrameSeen) {
-      this.clearRecoveryDeadline(recovery);
-      if (recovery.postRecoveryGapPending) this.issueRecovery(recovery, false);
-      else this.recovery = null;
-      return;
+    if (this.recoveryDeadlineTimer !== null) {
+      clearTimeout(this.recoveryDeadlineTimer);
+      this.recoveryDeadlineTimer = null;
     }
-    if (recovery.frameDeadline) return;
-    recovery.frameDeadline = setTimeout(() => {
-      recovery.frameDeadline = null;
-      if (this.closed || this.recovery !== recovery || recovery.validFrameSeen) return;
-      if (!recovery.forceSnapshot) this.issueRecovery(recovery, true);
-      else
-        this.failRecovery("fault.subscription.recoveryFrameTimedOut", { contentEligible: false });
-    }, PROTOCOL_V4_LIMITS.logicalFrameAssemblyTimeoutMs);
-  }
-
-  private clearRecoveryDeadline(recovery: NonNullable<SessionsIndexStore["recovery"]>): void {
-    if (!recovery.frameDeadline) return;
-    clearTimeout(recovery.frameDeadline);
-    recovery.frameDeadline = null;
   }
 
   private discardRecovery(): void {
-    if (this.recovery) this.clearRecoveryDeadline(this.recovery);
-    this.recovery = null;
+    this.recoveryMachine.discard();
+    this.syncRecoveryDeadline();
   }
 
   private clearSubscribeRetry(): void {
@@ -566,26 +502,12 @@ export class SessionsIndexStore {
   }
 
   /**
-   * 内容确定性失败：终态 code 与传输失败区分，且**不排退避重订阅**——重订阅会拿到同一份读不懂的
-   * 内容，本 store 的退避会因此变成永不收敛的循环（清空投影 → 重订阅 → 再被拒 → …）。自愈仍有
-   * 路径：runtime 换代、fresh connect、用户重连都会重新订阅；被拿掉的只是那个循环。
-   *
-   * `contentEligible: false` 给**超时**终态用：deadline 没等到 recovery 帧是传输症状，不该被重标
-   * 成 contentRejected，更不该因此取消那次仍然有意义的重试。
-   */
-  private failRecovery(reasonCode: string, options: { contentEligible?: boolean } = {}): void {
-    // contentFault 必须在 discardRecovery 之前读。
-    const contentFault = this.recovery?.contentFault === true && options.contentEligible !== false;
-    this.failAndScheduleRecovery(contentFault ? SUBSCRIPTION_CONTENT_REJECTED : reasonCode, {
-      scheduleRetry: !contentFault,
-    });
-  }
-
-  /**
    * recovery/subscribe 失败时撤销旧 projection 的 live 证明，并用有界退避重新取权威
    * snapshot。error 仍对外可观测；重试仅在 transport/runtime 仍属于当前代际时执行。
    *
-   * `scheduleRetry: false` 只给确定性失败用：重试必然得到同一结果时不该排它。
+   * `scheduleRetry: false` 只给确定性内容失败用（决策机已解析 code=contentRejected）：
+   * 重试必然得到同一份读不懂的内容时不该排它；自愈仍有路径——runtime 换代、fresh
+   * connect、用户重连都会重新订阅，被拿掉的只是那个永不收敛的循环。
    */
   private failAndScheduleRecovery(
     reasonCode: string,
@@ -597,8 +519,7 @@ export class SessionsIndexStore {
     this.subscriptionId = null;
     this.awaitingInitial = null;
     this.subscriptionHasAppliedBase = false;
-    this.state = EMPTY_SESSIONS_INDEX_STATE;
-    this.cachedList = null;
+    this.clearProjection();
     this.status = "error";
     logger.warn(`[v4-sessions-index] recovery fail-closed: ${reasonCode}`);
     if (transport && previousSubscriptionId) {
@@ -607,10 +528,7 @@ export class SessionsIndexStore {
     this.clearErrorRecoveryRetry();
     if (transport && !this.closed && options.scheduleRetry !== false) {
       const attempt = this.errorRecoveryRetryAttempt;
-      const delayMs =
-        ERROR_RECOVERY_RETRY_DELAYS_MS[
-          Math.min(attempt, ERROR_RECOVERY_RETRY_DELAYS_MS.length - 1)
-        ];
+      const delayMs = errorRecoveryRetryDelayMs(attempt);
       const nextAttempt = Math.min(attempt + 1, ERROR_RECOVERY_RETRY_DELAYS_MS.length - 1);
       const generation = this.generation;
       this.errorRecoveryRetryAttempt = nextAttempt;
@@ -631,20 +549,14 @@ export class SessionsIndexStore {
   private handleRuntimeRestart(): void {
     if (this.closed || !this.transport) return;
     const transport = this.transport;
-    const now = Date.now();
-    if (now - this.lastRuntimeRestartAt >= RUNTIME_RESTART_BURST_RESET_MS) {
-      this.runtimeRestartBurstCount = 0;
-    }
-    this.lastRuntimeRestartAt = now;
-    const delayMs =
-      this.runtimeRestartBurstCount === 0
-        ? 0
-        : Math.min(
-            RUNTIME_RESTART_RECONNECT_BASE_DELAY_MS *
-              2 ** Math.min(this.runtimeRestartBurstCount - 1, 16),
-            RUNTIME_RESTART_RECONNECT_MAX_DELAY_MS,
-          );
-    this.runtimeRestartBurstCount += 1;
+    // restart burst 合并退避收敛在 topicSubscriptionRecovery（纯函数）；稳定 30s 后
+    // 恢复首跳立即重连，连续 restart 指数退避防重连风暴。
+    const { delayMs, state: backoffState } = runtimeRestartReconnectDelayMs(
+      { burstCount: this.runtimeRestartBurstCount, lastRestartAt: this.lastRuntimeRestartAt },
+      Date.now(),
+    );
+    this.runtimeRestartBurstCount = backoffState.burstCount;
+    this.lastRuntimeRestartAt = backoffState.lastRestartAt;
     this.generation += 1;
     this.clearErrorRecoveryRetry();
     this.errorRecoveryRetryAttempt = 0;
@@ -661,7 +573,7 @@ export class SessionsIndexStore {
     }
     // runtimeRestarted 不能每到一条就立即 connect。若上游异常地连续发布
     // restart，subscribe 会反向触发更多 runtime 启动，形成无上限重连风暴。这里将 burst
-    // 合并为一次 fresh subscribe，并按连续次数指数退避；稳定 30 秒后恢复首跳立即重连。
+    // 合并为一次 fresh subscribe，并按连续次数指数退避。
     this.runtimeRestartReconnectTimer = setTimeout(() => {
       this.runtimeRestartReconnectTimer = null;
       if (this.closed || this.transport !== transport) return;
@@ -690,8 +602,7 @@ export class SessionsIndexStore {
     }
     // runtime 已不存在时旧 summary 的 running/attention 失去 live 证明；持久 task 行由
     // tasks-index 保留，sessions-index 投影必须清空以避免孤儿 spinner。
-    this.state = EMPTY_SESSIONS_INDEX_STATE;
-    this.cachedList = null;
+    this.clearProjection();
     this.status = "dormant";
     this.emit();
   }
@@ -740,33 +651,71 @@ export class SessionsIndexStore {
     return previous;
   }
 
-  /** 应用一帧；断档返回 true（调用方重订阅）。 */
-  applyFrame(frame: SessionsIndexTopicFrame): boolean {
-    const { state, gap } = applySessionsIndexFrame(this.state, frame);
-    if (gap) return true;
-    if (state !== this.state) {
-      this.state = state;
-      this.cachedList = null;
+  /**
+   * 应用一帧（snapshot 全量替换 / 衔接 delta 原地 upsert-remove）；断档返回 true。
+   * 原实现每条 delta `new Map(current.sessions)` 全量拷贝——改为唯一 mutable Map 原地
+   * 写入，每帧只换一个 4 字段的不可变 state 对象 + 内容版本号，消费端 getSessions()
+   * 按版本脏标记缓存排序结果，读路径不再每帧 O(n log n)。
+   */
+  private applyFrame(frame: SessionsIndexTopicFrame): boolean {
+    if (frame.payload.kind === "snapshot") {
+      this.sessionsById.clear();
+      for (const session of frame.payload.snapshot.sessions) {
+        this.sessionsById.set(session.sessionId, session);
+      }
+      this.state = {
+        workspaceId: frame.payload.snapshot.workspaceId,
+        logEpoch: frame.payload.snapshot.logEpoch,
+        seq: frame.toSeq,
+        sessionsVersion: this.state.sessionsVersion + 1,
+      };
       this.emit();
+      return false;
     }
+    // 断档/重复判定收敛在 topicSubscriptionRecovery.classifyDeltaContinuity。
+    const continuity = classifyDeltaContinuity(this.state.seq, frame.fromSeq, frame.toSeq);
+    if (continuity === "duplicate") return false;
+    if (continuity === "gap") return true;
+    for (const delta of frame.payload.deltas) {
+      if (delta.op === "session.upserted") {
+        this.sessionsById.set(delta.session.sessionId, delta.session);
+      } else {
+        this.sessionsById.delete(delta.sessionId);
+      }
+    }
+    this.state = {
+      ...this.state,
+      seq: frame.toSeq,
+      sessionsVersion: this.state.sessionsVersion + 1,
+    };
+    this.emit();
     return false;
   }
 
-  /** 断档/重连时清空，等待新 snapshot。 */
+  /** 断档/重连时清空投影，等待新 snapshot。 */
   reset(): void {
     this.discardRecovery();
     this.subscriptionHasAppliedBase = false;
-    this.state = EMPTY_SESSIONS_INDEX_STATE;
-    this.cachedList = null;
+    this.clearProjection();
     this.emit();
+  }
+
+  private clearProjection(): void {
+    this.sessionsById.clear();
+    this.state = {
+      ...EMPTY_SESSIONS_INDEX_STATE,
+      sessionsVersion: this.state.sessionsVersion + 1,
+    };
+    this.cachedList = null;
   }
 
   /** 会话列表（默认按 lastActivityAt 降序；分组/pin 是更上层逻辑）。 */
   getSessions(): SessionSummary[] {
-    if (this.cachedList === null) {
-      this.cachedList = [...this.state.sessions.values()].sort(
+    if (this.cachedList === null || this.cachedListVersion !== this.state.sessionsVersion) {
+      this.cachedList = [...this.sessionsById.values()].sort(
         (a, b) => b.lastActivityAt - a.lastActivityAt,
       );
+      this.cachedListVersion = this.state.sessionsVersion;
     }
     return this.cachedList;
   }

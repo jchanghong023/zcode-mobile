@@ -13,6 +13,10 @@ import {
   type WindowHostControllerTaskFrame,
   type WindowHostControllerTaskRow,
 } from "@zcode/shared/zcode-protocol-v4";
+import {
+  readDocumentVisibilityState,
+  resolveSubscriptionVisibility,
+} from "@/v4/topicSubscriptionRecovery.js";
 import { logger } from "@/logger.js";
 
 interface WindowControllerTaskListRegistry {
@@ -186,9 +190,10 @@ export function getWindowControllerTaskListRegistry(
     });
     void Promise.all(
       [CONTROLLER_WORKSPACES_TOPIC, CONTROLLER_TASKS_INDEX_TOPIC].map(async (topic) => {
+        // 订阅时按页面实际可见性传 QoS hint，后台低频调度，避免写死 foreground 浪费流量电量。
         const result = await controller.subscribeControllerV4({
           topic,
-          visibility: "foreground",
+          visibility: resolveSubscriptionVisibility(readDocumentVisibilityState()),
         });
         if (!started || generation !== startGeneration) {
           await controller.unsubscribeControllerV4({

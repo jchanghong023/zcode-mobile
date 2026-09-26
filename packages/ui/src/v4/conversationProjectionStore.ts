@@ -10,7 +10,6 @@ import {
   isDeterministicContentFault,
   parseConversationTopic,
   PROTOCOL_V4_LIMITS,
-  SUBSCRIPTION_CONTENT_REJECTED,
   type ConversationRow,
   type ConversationSnapshot,
   type ConversationOpenTiming,
@@ -22,18 +21,18 @@ import {
 import { logger } from "@/logger.js";
 import type { ConversationTurnNavigatorHydrationResult } from "@/v4/conversationTurnNavigatorHelpers.js";
 import type { ConversationTransport } from "@/v4/transport.js";
+import {
+  classifyDeltaContinuity,
+  isRuntimeRecycleSubscribeErrorMessage,
+  isSubscriptionNotOwnedErrorMessage,
+  readDocumentVisibilityState,
+  resolveSubscriptionVisibility,
+  TopicSubscriptionRecoveryMachine,
+  transientSubscribeRetryDelayMs,
+  type TopicRecoveryDecision,
+  type TopicResyncErrorKind,
+} from "@/v4/topicSubscriptionRecovery.js";
 import { uiMemoryDiagnosticsRegistry } from "@/lib/memoryDiagnostics.js";
-
-/**
- * runtime 换代打断 subscribe 后的退避节奏。
- *
- * CUA Helper 冷启动就绪会 recycleUntilStable → disposeWorkspace 回收 agent
- * runtime，在途 subscribe 被 rejectAll 打断。若把这次瞬态失败定格成 status="error"，
- * 懒启动的 agent 在 dispose 后可能无人拉起，onRuntimeRestart 就不会到达，面板只能靠用户
- * 手点「重新连接」。subscribeConversationV4 走 start-if-needed，重订阅自身会拉起 runtime，
- * 所以这里按 sessionsIndexStore 的既定模式做有界退避。
- */
-const RUNTIME_RECYCLE_RETRY_DELAYS_MS = [250, 1_000, 3_000] as const;
 
 /**
  * accepted ACK 后等待权威输入投影的宽限期。
@@ -57,21 +56,12 @@ function roundedDuration(startedAt: number, endedAt: number): number {
 }
 
 /**
- * 是否为 runtime 换代/回收导致的瞬态 subscribe 失败。
- *
- * 三种文案都来自同一次回收：transport 关闭时 ZCodeProtocolClient.rejectAll 打断在途请求
- * （transport closed），复用已回收 client 时 assertNotDisposed 早退（client disposed），
- * 以及 runtime 尚未重新拉起时的 fail-fast（runtime is not running）。
+ * 是否为 runtime 换代/回收导致的瞬态 subscribe 失败。词表收敛在
+ * topicSubscriptionRecovery（与 sessionsIndexStore 共用同一判定）。
  */
 function isRuntimeRecycleError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return (
-    // 冷订阅可能亲自拉起新 runtime；restart 令在途 ACK 失效后仍须有界重订，不能停在 error。
-    message.includes("fault.subscription.runtimeRestarted") ||
-    message.includes("ZCode agent transport closed") ||
-    message.includes("ZCode Protocol client disposed") ||
-    message.includes("ZCode Protocol client is disposed") ||
-    message.includes("ZCode Agent runtime is not running")
+  return isRuntimeRecycleSubscribeErrorMessage(
+    error instanceof Error ? error.message : String(error),
   );
 }
 
@@ -296,19 +286,14 @@ export class ConversationProjectionStore {
   private awaitingInitial: { subscriptionId: string; mode: "snapshot" | "resume" } | null = null;
   /** 当前 subscription 是否已由旧 applied base 或本代 logical frame 证明水位有效。 */
   private subscriptionHasAppliedBase = false;
-  private recovery: {
-    subscriptionId: string;
-    requestInFlight: boolean;
-    ackReceived: boolean;
-    validFrameSeen: boolean;
-    upgradePending: boolean;
-    ackMode: "snapshot" | "resume" | null;
-    forceSnapshot: boolean;
-    postRecoveryGapPending: boolean;
-    frameDeadline: ReturnType<typeof setTimeout> | null;
-    /** 本次 flight 是为内容确定性失败发起的：终态用 contentRejected，不混进瞬态统计。 */
-    contentFault: boolean;
-  } | null = null;
+  /**
+   * same-sub recovery 决策机（与 sessionsIndexStore 共享实现）。store 侧只保留：
+   * 执行 resync、持有 deadline 定时器、把决策落到自己的状态写入——-flight 记账
+   * （in-flight/ACK/升级/contentFault）原先两份实现已语义分叉，收敛到状态机。
+   */
+  private readonly recoveryMachine = new TopicSubscriptionRecoveryMachine();
+  /** logical frame assembly deadline 的定时器（机器只输出 deadlineArmed，定器归 store）。 */
+  private recoveryDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly offAssemblyFault: () => void;
   private readonly offRuntimeRestart: (() => void) | null = null;
   private readonly offRuntimeLifecycle: (() => void) | null = null;
@@ -384,9 +369,28 @@ export class ConversationProjectionStore {
     return () => this.modelTransitionListeners.delete(listener);
   }
 
+  /**
+   * 状态更新即时、监听者通知按 microtask 合帧（与 windowControllerTaskListRegistry
+   * 的 notifyOnce 同模式）。原因：流式输出期间同一 tick 内会连续 apply 多条 delta 帧，
+   * 原先每条都同步 for-listener 广播，useSyncExternalStore 消费者会在一个宏任务内
+   * 全树重渲染几十次。useSyncExternalStore 契约不受影响：getSnapshot 始终返回当前
+   * 已提交的缓存引用（state 引用每次更新即换新），合帧只推迟「通知」这一动作，
+   * 不产生中间不一致视图——通知时读到的已是本 tick 的最终合并态。
+   */
   private setState(patch: Partial<ConversationStoreState>): void {
     this.state = { ...this.state, ...patch };
-    for (const listener of this.listeners) listener();
+    this.scheduleNotify();
+  }
+
+  private notificationScheduled = false;
+
+  private scheduleNotify(): void {
+    if (this.notificationScheduled) return;
+    this.notificationScheduled = true;
+    queueMicrotask(() => {
+      this.notificationScheduled = false;
+      for (const listener of this.listeners) listener();
+    });
   }
 
   /**
@@ -424,6 +428,9 @@ export class ConversationProjectionStore {
       const result = await this.transport.subscribe({
         topic: this.topic,
         base: snapshot ? { logEpoch: snapshot.logEpoch, seq: snapshot.seq } : undefined,
+        // QoS hint 只在订阅发起时取值（不做运行时重订阅/升降级）：
+        // 页面隐藏期间发起的订阅按 background 调度，帧语义不变。
+        visibility: resolveSubscriptionVisibility(readDocumentVisibilityState()),
       });
       if (generation !== this.generation || this.closed) {
         // 过期代际：这份订阅已无人消费，立即退订。
@@ -535,12 +542,13 @@ export class ConversationProjectionStore {
   /**
    * 有界退避重连。重订阅走 start-if-needed（zcodeAgentService.subscribeConversationV4），
    * 自身即可把懒启动的 runtime 拉起来——这是 available 永不到达时唯一的自愈路径。
+   * 退避表收敛在 topicSubscriptionRecovery（与 sessionsIndexStore 瞬时订阅重试同一张表）。
    * 返回 true 表示已接管，调用方不应再落 error。
    */
   private scheduleRuntimeRecycleReconnect(generation: number): boolean {
     if (this.closed) return false;
-    const delayMs = RUNTIME_RECYCLE_RETRY_DELAYS_MS[this.runtimeRecycleRetryAttempt];
-    if (delayMs === undefined) return false;
+    const delayMs = transientSubscribeRetryDelayMs(this.runtimeRecycleRetryAttempt);
+    if (delayMs === null) return false;
     this.runtimeRecycleRetryAttempt += 1;
     this.clearRuntimeRecycleRetry();
     // 保留旧 snapshot：换代期间投影未被污染，重连成功会原子替换。
@@ -617,18 +625,23 @@ export class ConversationProjectionStore {
     if (initial || (deliveryKind === "recovery" && awaitingInitial)) {
       this.awaitingInitial = null;
     }
-    if (deliveryKind === "online" && this.recovery && frame.payload.kind === "snapshot") {
+    if (
+      deliveryKind === "online" &&
+      this.recoveryMachine.active &&
+      frame.payload.kind === "snapshot"
+    ) {
       // online overflow snapshot 本身是完整权威状态，可建立 applied base；但它不冒充
       // recovery delivery，flight 仍等待自己的 recovery frame/ACK 收口。
       this.applyFrame(frame, { subscribeMode: null, recovery: false, online: true });
       return;
     }
-    if (deliveryKind === "online" && this.recovery) {
+    if (deliveryKind === "online" && this.recoveryMachine.active) {
       // recovery reservation 之后的 online 可能与 ACK 同 read 到达；在 recovery
       // logical frame 已 apply 后看到非重复 online，ACK 收口时必须再开 successor flight。
-      if (frame.toSeq > (this.state.snapshot?.seq ?? 0)) {
-        this.recovery.postRecoveryGapPending ||= this.recovery.validFrameSeen;
-      }
+      this.recoveryMachine.onOnlineFrameDuringFlight(
+        frame.payload.kind,
+        frame.toSeq > (this.state.snapshot?.seq ?? 0),
+      );
       return;
     }
     if (frame.payload.kind === "deltas" && !this.subscriptionHasAppliedBase) {
@@ -697,13 +710,22 @@ export class ConversationProjectionStore {
       return;
     }
     const current = this.state.snapshot;
+    // 断档/重复判定收敛在 topicSubscriptionRecovery.classifyDeltaContinuity
+    // （与 sessionsIndexStore 同一规则，原先两处内联实现）。
+    const continuity = classifyDeltaContinuity(
+      current === null ? null : current.seq,
+      frame.fromSeq,
+      frame.toSeq,
+    );
     // 规则 2a：迟到/重复 logical frame 永远静默丢弃。若它是 ACK 后的 aligned
     // recovery `(N,N]`，则只收口 flight，不重复 apply。
-    if (current && frame.toSeq <= current.seq) {
+    if (continuity === "duplicate") {
       if (context.recovery) this.markRecoveryFrameSeen();
       return;
     }
-    if (!current || frame.fromSeq !== current.seq) {
+    // classify 的 "gap" 已涵盖无水位（delta 不能拼到空状态）；`|| current === null`
+    // 是给 TS 的等价显式收窄。
+    if (continuity === "gap" || current === null) {
       // 规则 2：断档不猜。状态本身仍是 seq=current.seq 时刻的一致投影（这帧没碰它），
       // 所以 base 仍合法——重订阅让服务端裁决续传或全量；若断档发生在 subscribe 的
       // resume 续传帧上（服务端已裁决过一次仍不衔接），丢 base 强制 snapshot 防循环。
@@ -792,9 +814,11 @@ export class ConversationProjectionStore {
     // 缺失/伪 deliveryKind 会以 undefined typed fault 到达；若 recovery 已在途，
     // 必须 fail closed/升级，不能把坏 recovery 当普通 burst 后永远等待。
     const recoveryFault =
-      deliveryKind === "recovery" || (deliveryKind === undefined && this.recovery !== null);
-    if (deliveryKind === "online" && this.recovery) {
-      this.recovery.postRecoveryGapPending ||= this.recovery.validFrameSeen;
+      deliveryKind === "recovery" || (deliveryKind === undefined && this.recoveryMachine.active);
+    if (deliveryKind === "online" && this.recoveryMachine.active) {
+      // recovery reservation 之后的 online fault：若 recovery 帧已 apply，记为
+      // post-recovery gap，ACK 收口时开 successor flight。
+      this.recoveryMachine.onOnlineFrameDuringFlight("deltas", true);
       return;
     }
     this.requestRecovery(recoveryFault);
@@ -807,60 +831,65 @@ export class ConversationProjectionStore {
       void this.connect({ forceSnapshot: true });
       return;
     }
-    const contentFault = options.contentFault === true;
-    const existing = this.recovery;
-    if (existing) {
-      // 一旦本次 flight 里出现过内容失败，终态就归内容失败：后续瞬态 fault 不该把它洗白。
-      if (contentFault) existing.contentFault = true;
-      if (!recoveryEvent) return;
-      if (existing.forceSnapshot) {
-        this.failRecovery("fault.subscription.recoveryFailed");
-        return;
-      }
-      // recovery logical/fault 可早于 ACK Promise continuation；记住升级意图，
-      // ACK=resume 后立即 force snapshot。普通 burst gap 不设置此标记。
-      if (existing.requestInFlight || !existing.ackReceived) {
-        existing.upgradePending = true;
-        return;
-      }
-      if (existing.ackMode === "resume") this.issueRecovery(existing, true);
-      else this.failRecovery("fault.subscription.recoveryFailed");
-      return;
-    }
-    const recovery = {
-      subscriptionId,
-      requestInFlight: false,
-      ackReceived: false,
-      validFrameSeen: false,
-      upgradePending: false,
-      ackMode: null,
-      forceSnapshot: false,
-      postRecoveryGapPending: false,
-      frameDeadline: null,
-      contentFault,
-    };
-    this.recovery = recovery;
-    // 内容失败跳过 resume 档直接强制 snapshot；瞬态失败仍按原阶梯先试 resume。
-    this.issueRecovery(recovery, contentFault);
+    // gap→resume、连续失败→升级 forceSnapshot、内容失败终态的决策收敛在
+    // topicSubscriptionRecovery（与 sessionsIndexStore 共享）；这里只执行副作用。
+    this.applyRecoveryDecision(
+      this.recoveryMachine.requestRecovery({
+        subscriptionId,
+        recoveryEvent,
+        contentFault: options.contentFault === true,
+      }),
+    );
   }
 
-  private issueRecovery(
-    recovery: NonNullable<ConversationProjectionStore["recovery"]>,
-    forceSnapshot: boolean,
-  ): void {
-    this.clearRecoveryDeadline(recovery);
+  /** 执行状态机决策：副作用（resync/connect/终态写入）归 store，决策归机器。 */
+  private applyRecoveryDecision(decision: TopicRecoveryDecision): void {
+    switch (decision.kind) {
+      case "resync":
+        this.executeRecoveryResync(decision.forceSnapshot);
+        break;
+      case "freshSubscribe": {
+        // 线上事件：notOwned 表示某一层已不认这份 subscription
+        // ownership（scope 换代静默驱逐、错位 unsubscribe 等状态分歧），是确定性失效
+        // 而非瞬态故障；停在 error 等手动重连会让会话永久卡死。本地 snapshot 仍是一致
+        // 投影，携当前水位 fresh subscribe 由服务端裁决 resume/snapshot（04-sync 规则 3），
+        // 完成自愈。仅对 notOwned 特判，避免瞬态错误引发重连风暴。
+        void this.connect();
+        break;
+      }
+      case "failClosed":
+        // 内容确定性失败与传输失败必须可区分（code 已由机器解析，词表见 wire-fault.ts）。
+        logger.warn(`[v4-store] ${this.topic} recovery fail-closed: ${decision.code}`);
+        this.setState({ status: "error", lastError: decision.code });
+        break;
+      case "resyncFailed":
+        this.setState({ status: "error", lastError: decision.message });
+        break;
+      case "runtimeUnavailable":
+        // conversation 的 resync 失败词表不含 runtime 缺失（那条路走 connect 的回收
+        // 退避）；防御分支与原 catch 兜底一致，落 error 保留投影交 retry()。
+        this.setState({ status: "error", lastError: RUNTIME_RECYCLED_ERROR });
+        break;
+      case "none":
+        break;
+    }
+    this.syncRecoveryDeadline();
+  }
+
+  /** 发出/升级 same-sub resync（原 issueRecovery 的 IO 部分）。 */
+  private executeRecoveryResync(forceSnapshot: boolean): void {
+    const subscriptionId = this.state.subscriptionId;
+    if (!subscriptionId) {
+      this.discardRecovery();
+      return;
+    }
     const snapshot = this.state.snapshot;
+    // 未建立 applied base 的 flight 不得带水位，必须全量。
     const effectiveForceSnapshot = forceSnapshot || !this.subscriptionHasAppliedBase;
-    recovery.requestInFlight = true;
-    recovery.ackReceived = false;
-    recovery.ackMode = null;
-    recovery.upgradePending = false;
-    recovery.validFrameSeen = false;
-    recovery.forceSnapshot = effectiveForceSnapshot;
-    recovery.postRecoveryGapPending = false;
+    const token = this.recoveryMachine.onResyncIssued(effectiveForceSnapshot);
     void this.transport
       .resync({
-        subscriptionId: recovery.subscriptionId,
+        subscriptionId,
         base:
           this.subscriptionHasAppliedBase && snapshot
             ? { logEpoch: snapshot.logEpoch, seq: snapshot.seq }
@@ -868,97 +897,48 @@ export class ConversationProjectionStore {
         ...(effectiveForceSnapshot ? { forceSnapshot: true } : {}),
       })
       .then((result) => {
-        if (this.closed || this.recovery !== recovery) return;
-        if (result.ack.subscriptionId !== recovery.subscriptionId) {
+        if (this.closed || !this.recoveryMachine.isActiveToken(token)) return;
+        if (result.ack.subscriptionId !== subscriptionId) {
           throw new Error("fault.subscription.resyncGenerationMismatch");
         }
-        recovery.requestInFlight = false;
-        recovery.ackReceived = true;
-        recovery.ackMode = result.ack.mode;
-        this.settleRecovery(recovery);
+        this.applyRecoveryDecision(this.recoveryMachine.onResyncAck(result.ack.mode));
       })
       .catch((error) => {
-        if (this.closed || this.recovery !== recovery) return;
-        this.clearRecoveryDeadline(recovery);
-        this.recovery = null;
+        if (this.closed || !this.recoveryMachine.isActiveToken(token)) return;
         const message = error instanceof Error ? error.message : String(error);
         logger.warn(`[v4-store] resync ${this.topic} 失败: ${message}`);
-        if (message.includes("fault.subscription.notOwned")) {
-          // 线上事件：notOwned 表示某一层已不认这份 subscription
-          // ownership（scope 换代静默驱逐、错位 unsubscribe 等状态分歧），是确定性失效
-          // 而非瞬态故障；停在 error 等手动重连会让会话永久卡死。本地 snapshot 仍是一致
-          // 投影，携当前水位 fresh subscribe 由服务端裁决 resume/snapshot（04-sync 规则 3），
-          // 完成自愈。仅对 notOwned 特判，避免瞬态错误引发重连风暴。
-          void this.connect();
-          return;
-        }
-        this.setState({ status: "error", lastError: message });
+        const kind: TopicResyncErrorKind = isSubscriptionNotOwnedErrorMessage(message)
+          ? "notOwned"
+          : "transient";
+        this.applyRecoveryDecision(this.recoveryMachine.onResyncError(kind, message));
       });
   }
 
   private markRecoveryFrameSeen(): void {
-    const recovery = this.recovery;
-    if (!recovery) return;
-    recovery.validFrameSeen = true;
-    this.settleRecovery(recovery);
+    if (!this.recoveryMachine.active) return;
+    this.applyRecoveryDecision(this.recoveryMachine.onRecoveryFrameSeen());
   }
 
-  private settleRecovery(recovery: NonNullable<ConversationProjectionStore["recovery"]>): void {
-    if (this.recovery !== recovery || !recovery.ackReceived || recovery.requestInFlight) return;
-    if (recovery.upgradePending) {
-      this.clearRecoveryDeadline(recovery);
-      if (!recovery.forceSnapshot && recovery.ackMode === "resume") {
-        this.issueRecovery(recovery, true);
-      } else {
-        this.failRecovery("fault.subscription.recoveryFailed");
+  /** 机器的 deadlineArmed 与本地定时器保持同步（定器归 store，机器保持纯函数）。 */
+  private syncRecoveryDeadline(): void {
+    if (this.recoveryMachine.deadlineArmed) {
+      if (this.recoveryDeadlineTimer === null) {
+        this.recoveryDeadlineTimer = setTimeout(() => {
+          this.recoveryDeadlineTimer = null;
+          this.applyRecoveryDecision(this.recoveryMachine.onFrameDeadlineElapsed());
+        }, PROTOCOL_V4_LIMITS.logicalFrameAssemblyTimeoutMs);
       }
       return;
     }
-    if (recovery.validFrameSeen) {
-      this.clearRecoveryDeadline(recovery);
-      if (recovery.postRecoveryGapPending) {
-        this.issueRecovery(recovery, false);
-      } else {
-        this.recovery = null;
-      }
-      return;
+    if (this.recoveryDeadlineTimer !== null) {
+      clearTimeout(this.recoveryDeadlineTimer);
+      this.recoveryDeadlineTimer = null;
     }
-    if (recovery.frameDeadline) return;
-    recovery.frameDeadline = setTimeout(() => {
-      recovery.frameDeadline = null;
-      if (this.closed || this.recovery !== recovery || recovery.validFrameSeen) return;
-      if (!recovery.forceSnapshot) this.issueRecovery(recovery, true);
-      else
-        this.failRecovery("fault.subscription.recoveryFrameTimedOut", { contentEligible: false });
-    }, PROTOCOL_V4_LIMITS.logicalFrameAssemblyTimeoutMs);
-  }
-
-  private clearRecoveryDeadline(
-    recovery: NonNullable<ConversationProjectionStore["recovery"]>,
-  ): void {
-    if (!recovery.frameDeadline) return;
-    clearTimeout(recovery.frameDeadline);
-    recovery.frameDeadline = null;
   }
 
   private discardRecovery(): void {
-    if (this.recovery) this.clearRecoveryDeadline(this.recovery);
-    this.recovery = null;
-  }
-
-  /**
-   * `contentEligible: false` 给**超时**终态用：deadline 没等到 recovery 帧是传输症状，即使本次
-   * flight 起因是内容失败，也不该被重标成 contentRejected——那会连带取消一次仍然有意义的重试。
-   */
-  private failRecovery(reasonCode: string, options: { contentEligible?: boolean } = {}): void {
-    if (!this.recovery) return;
-    // 内容确定性失败与传输失败必须可区分：前者重连不会变好，遥测按 code 聚合时也不该把一次
-    // 版本失配读成网络抖动（reasonCode 词表见 wire-fault.ts）。
-    const contentFault = this.recovery.contentFault && options.contentEligible !== false;
-    const code = contentFault ? SUBSCRIPTION_CONTENT_REJECTED : reasonCode;
-    this.discardRecovery();
-    logger.warn(`[v4-store] ${this.topic} recovery fail-closed: ${code}`);
-    this.setState({ status: "error", lastError: code });
+    this.recoveryMachine.discard();
+    this.syncRecoveryDeadline();
   }
 
   private handleRuntimeRestart(reason?: "runtimeRestart" | "transportReplaced"): void {
