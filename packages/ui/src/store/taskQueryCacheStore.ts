@@ -1,11 +1,27 @@
 /* eslint-disable max-lines -- task query cache 的 descriptor、membership 与 mutation 必须在同一 Zustand 事务里维护，拆散会增加缓存一致性风险。 */
 import { create } from "zustand";
 import type { ZCodeTaskListItem } from "@zcode/services";
-import type { ZCodeTaskMeta } from "@zcode/shared";
+import type {
+  ZCodeTaskChangeSummary,
+  ZCodeTaskInteractionAutoResolution,
+  ZCodeTaskLastError,
+  ZCodeTaskMeta,
+  ZCodeTaskPendingInteraction,
+  ZCodeTaskGoal,
+} from "@zcode/shared";
+import type {
+  PendingInteractionSummary,
+  SessionWorkflowActivity,
+  SessionWorkflowRunSummary,
+} from "@zcode/shared/zcode-protocol-v4";
 import { matchesTaskListMembershipKind } from "@zcode/shared/zcode-protocol-v4";
 import { mergeTaskMetaCandidates } from "@/lib/zcodeTaskMetaMerge.js";
 import { compareZCodeTaskListItems } from "@/lib/taskListOrdering.js";
-import { getTaskListRowActivity, mergeTaskListMembershipFields } from "@/v4/taskListRowActivity.js";
+import {
+  getTaskListRowActivity,
+  mergeTaskListMembershipFields,
+  type TaskListRowActivity,
+} from "@/v4/taskListRowActivity.js";
 import {
   buildTaskEntityKey,
   buildTaskWorkspaceKey,
@@ -82,6 +98,9 @@ interface TaskQueryCacheState {
 }
 
 type CachedTaskListItem = ZCodeTaskListItem & { searchSnippets?: string[] };
+
+/** 查询缓存里的 task meta 条目（含可选搜索片段）；供 per-key 订阅 hook 复用类型。 */
+export type CachedTaskListMeta = CachedTaskListItem;
 
 function buildCachedTaskListResult(params: {
   descriptor: TaskListCacheDescriptor;
@@ -167,7 +186,277 @@ function sortTaskKeysByDescriptor(params: {
 // republish（membership 重拉、sessions-index 帧）产出的 item 都是全新对象引用。
 // 内容没变时如果照样换引用，taskMetaByEntityKey 和派生 items memo 会整列表换新，
 // 所有列表行无效重渲染。这里做逐字段等价判断，等价则保留旧引用。
-// 嵌套字段（lastError/target 等）用 JSON 比较；task meta 是小对象，代价可接受。
+// 热点嵌套字段（lastError/target/activity sidecar 等）原先走 JSON.stringify 逐字段序列化，
+// 流式期间每次 store set 都要全量序列化；这里改为专用浅比较函数。
+// 与原 JSON.stringify 比较的语义约定：
+// 1) 字段值不同 => 不等价（换新引用），与原行为一致；
+// 2) 键序不同但内容相同 => 等价（原 JSON.stringify 会误判不等价，这里更保守地保留旧引用，下游按字段读取无影响）；
+// 3) null/undefined 归一为"无值"（原序列化里 undefined 被丢弃、null 保留，两者展示语义等价）。
+function normalizeNullableValue<T>(value: T | null | undefined): T | null {
+  return value ?? null;
+}
+
+function areTaskLastErrorsEquivalent(
+  left: ZCodeTaskLastError | null,
+  right: ZCodeTaskLastError | null,
+): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (!left || !right) {
+    return false;
+  }
+  if (
+    left.message !== right.message ||
+    left.code !== right.code ||
+    left.traceId !== right.traceId ||
+    left.taskId !== right.taskId
+  ) {
+    return false;
+  }
+  const leftAttribution = normalizeNullableValue(left.attribution);
+  const rightAttribution = normalizeNullableValue(right.attribution);
+  if (leftAttribution === rightAttribution) {
+    return true;
+  }
+  if (!leftAttribution || !rightAttribution) {
+    return false;
+  }
+  return (
+    leftAttribution.source === rightAttribution.source &&
+    leftAttribution.reason === rightAttribution.reason &&
+    leftAttribution.errorPhase === rightAttribution.errorPhase &&
+    leftAttribution.exceptionKind === rightAttribution.exceptionKind &&
+    leftAttribution.providerId === rightAttribution.providerId &&
+    leftAttribution.modelId === rightAttribution.modelId &&
+    leftAttribution.providerKind === rightAttribution.providerKind &&
+    leftAttribution.transport === rightAttribution.transport &&
+    leftAttribution.statusCode === rightAttribution.statusCode &&
+    leftAttribution.providerErrorCode === rightAttribution.providerErrorCode &&
+    leftAttribution.retryable === rightAttribution.retryable
+  );
+}
+
+function areTaskGoalsEquivalent(
+  left: ZCodeTaskGoal | null | undefined,
+  right: ZCodeTaskGoal | null | undefined,
+): boolean {
+  const leftGoal = normalizeNullableValue(left);
+  const rightGoal = normalizeNullableValue(right);
+  if (leftGoal === rightGoal) {
+    return true;
+  }
+  if (!leftGoal || !rightGoal) {
+    return false;
+  }
+  return (
+    leftGoal.sessionID === rightGoal.sessionID &&
+    leftGoal.targetID === rightGoal.targetID &&
+    leftGoal.objective === rightGoal.objective &&
+    leftGoal.summaryTitle === rightGoal.summaryTitle &&
+    leftGoal.status === rightGoal.status &&
+    leftGoal.tokenBudget === rightGoal.tokenBudget &&
+    leftGoal.tokensUsed === rightGoal.tokensUsed &&
+    leftGoal.timeUsedSeconds === rightGoal.timeUsedSeconds &&
+    leftGoal.activeInputId === rightGoal.activeInputId &&
+    leftGoal.activeRunStartedAtMs === rightGoal.activeRunStartedAtMs &&
+    leftGoal.activeRunLastSeenAtMs === rightGoal.activeRunLastSeenAtMs &&
+    leftGoal.time.created === rightGoal.time.created &&
+    leftGoal.time.updated === rightGoal.time.updated
+  );
+}
+
+function areChangeSummariesEquivalent(
+  left: ZCodeTaskChangeSummary | null | undefined,
+  right: ZCodeTaskChangeSummary | null | undefined,
+): boolean {
+  const leftSummary = normalizeNullableValue(left);
+  const rightSummary = normalizeNullableValue(right);
+  if (leftSummary === rightSummary) {
+    return true;
+  }
+  if (!leftSummary || !rightSummary) {
+    return false;
+  }
+  if (
+    leftSummary.fileCount !== rightSummary.fileCount ||
+    leftSummary.added !== rightSummary.added ||
+    leftSummary.removed !== rightSummary.removed ||
+    leftSummary.files.length !== rightSummary.files.length
+  ) {
+    return false;
+  }
+  return leftSummary.files.every((file, index) => {
+    const otherFile = rightSummary.files[index];
+    if (!otherFile) {
+      return false;
+    }
+    return (
+      file.path === otherFile.path &&
+      file.added === otherFile.added &&
+      file.removed === otherFile.removed &&
+      file.writeCount === otherFile.writeCount &&
+      file.lastTurnIndex === otherFile.lastTurnIndex
+    );
+  });
+}
+
+function areInteractionAutoResolutionsEquivalent(
+  left: ZCodeTaskInteractionAutoResolution | null | undefined,
+  right: ZCodeTaskInteractionAutoResolution | null | undefined,
+): boolean {
+  const leftResolution = normalizeNullableValue(left);
+  const rightResolution = normalizeNullableValue(right);
+  if (leftResolution === rightResolution) {
+    return true;
+  }
+  if (!leftResolution || !rightResolution) {
+    return false;
+  }
+  if (leftResolution.state !== rightResolution.state) {
+    return false;
+  }
+  if (leftResolution.state === "snoozed") {
+    const rightSnoozed = rightResolution as { startedAt: number; snoozedAt: number };
+    return (
+      leftResolution.startedAt === rightSnoozed.startedAt &&
+      leftResolution.snoozedAt === rightSnoozed.snoozedAt
+    );
+  }
+  const rightTimed = rightResolution as {
+    startedAt: number;
+    visibleAt: number;
+    deadlineAt: number;
+  };
+  return (
+    leftResolution.startedAt === rightTimed.startedAt &&
+    leftResolution.visibleAt === rightTimed.visibleAt &&
+    leftResolution.deadlineAt === rightTimed.deadlineAt
+  );
+}
+
+function areTaskPendingInteractionsEquivalent(
+  left: ZCodeTaskPendingInteraction | null | undefined,
+  right: ZCodeTaskPendingInteraction | null | undefined,
+): boolean {
+  const leftInteraction = normalizeNullableValue(left);
+  const rightInteraction = normalizeNullableValue(right);
+  if (leftInteraction === rightInteraction) {
+    return true;
+  }
+  if (!leftInteraction || !rightInteraction) {
+    return false;
+  }
+  if (
+    leftInteraction.interactionId !== rightInteraction.interactionId ||
+    leftInteraction.kind !== rightInteraction.kind ||
+    leftInteraction.toolName !== rightInteraction.toolName
+  ) {
+    return false;
+  }
+  return areInteractionAutoResolutionsEquivalent(
+    leftInteraction.autoResolution,
+    rightInteraction.autoResolution,
+  );
+}
+
+function areWorkflowRunSummariesEquivalent(
+  left: SessionWorkflowRunSummary,
+  right: SessionWorkflowRunSummary,
+): boolean {
+  if (
+    left.runId !== right.runId ||
+    left.toolCallId !== right.toolCallId ||
+    left.name !== right.name ||
+    left.status !== right.status ||
+    left.stopReason !== right.stopReason ||
+    left.startedAt !== right.startedAt ||
+    left.currentPhase !== right.currentPhase ||
+    left.agentsWorking !== right.agentsWorking ||
+    left.phases.length !== right.phases.length
+  ) {
+    return false;
+  }
+  return left.phases.every((phase, index) => {
+    const otherPhase = right.phases[index];
+    if (!otherPhase || phase.name !== otherPhase.name || phase.status !== otherPhase.status) {
+      return false;
+    }
+    const leftAlongside = phase.alongside ?? [];
+    const rightAlongside = otherPhase.alongside ?? [];
+    return (
+      leftAlongside.length === rightAlongside.length &&
+      leftAlongside.every((value, alongsideIndex) => value === rightAlongside[alongsideIndex])
+    );
+  });
+}
+
+function areTaskListRowActivitiesEquivalent(
+  left: TaskListRowActivity | null,
+  right: TaskListRowActivity | null,
+): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (!left || !right) {
+    return false;
+  }
+  if (
+    left.phase !== right.phase ||
+    left.lastActivityAt !== right.lastActivityAt ||
+    left.hasBackgroundWork !== right.hasBackgroundWork
+  ) {
+    return false;
+  }
+  const leftPending: PendingInteractionSummary | null = normalizeNullableValue(
+    left.pendingInteractions,
+  );
+  const rightPending: PendingInteractionSummary | null = normalizeNullableValue(
+    right.pendingInteractions,
+  );
+  if (Boolean(leftPending) !== Boolean(rightPending)) {
+    return false;
+  }
+  if (
+    leftPending &&
+    rightPending &&
+    (leftPending.permissionCount !== rightPending.permissionCount ||
+      leftPending.userInputCount !== rightPending.userInputCount)
+  ) {
+    return false;
+  }
+  const leftWorkflow: SessionWorkflowActivity | null = normalizeNullableValue(
+    left.workflowActivity,
+  );
+  const rightWorkflow: SessionWorkflowActivity | null = normalizeNullableValue(
+    right.workflowActivity,
+  );
+  if (Boolean(leftWorkflow) !== Boolean(rightWorkflow)) {
+    return false;
+  }
+  if (!leftWorkflow || !rightWorkflow) {
+    return true;
+  }
+  return (
+    leftWorkflow.runs.length === rightWorkflow.runs.length &&
+    leftWorkflow.runs.every((run, index) =>
+      areWorkflowRunSummariesEquivalent(
+        run,
+        rightWorkflow.runs[index] as SessionWorkflowRunSummary,
+      ),
+    )
+  );
+}
+
+// 已由专用浅比较函数覆盖的热点嵌套字段；通用循环必须跳过，
+// 避免再退回 JSON.stringify 的键序敏感比较（键序不同但内容一致时应保留旧引用）。
+const dedicatedNestedFieldKeys = new Set([
+  "lastError",
+  "target",
+  "changeSummary",
+  "pendingInteraction",
+]);
+
 function areCachedTaskListItemsEquivalent(
   left: CachedTaskListItem,
   right: CachedTaskListItem,
@@ -175,16 +464,48 @@ function areCachedTaskListItemsEquivalent(
   if (left === right) {
     return true;
   }
+  // 热点嵌套字段先走专用浅比较，命中差异直接短路。
+  if (
+    !areTaskLastErrorsEquivalent(
+      normalizeNullableValue(left.lastError),
+      normalizeNullableValue(right.lastError),
+    ) ||
+    !areTaskGoalsEquivalent(left.target, right.target) ||
+    !areChangeSummariesEquivalent(left.changeSummary, right.changeSummary) ||
+    !areTaskPendingInteractionsEquivalent(left.pendingInteraction, right.pendingInteraction) ||
+    !areTaskListRowActivitiesEquivalent(getTaskListRowActivity(left), getTaskListRowActivity(right))
+  ) {
+    return false;
+  }
   const leftRecord = left as unknown as Record<string, unknown>;
   const rightRecord = right as unknown as Record<string, unknown>;
   const leftKeys = Object.keys(leftRecord);
   if (leftKeys.length !== Object.keys(rightRecord).length) {
     return false;
   }
+  // activity sidecar 已用专用比较函数覆盖；取引用以便在通用循环里跳过同一对象，
+  // 避免再退回 JSON.stringify 的键序敏感比较。
+  const leftActivity = getTaskListRowActivity(left);
+  const rightActivity = getTaskListRowActivity(right);
   for (const key of leftKeys) {
     const leftValue = leftRecord[key];
     const rightValue = rightRecord[key];
     if (leftValue === rightValue) {
+      continue;
+    }
+    if (leftValue === leftActivity || rightValue === rightActivity) {
+      continue;
+    }
+    if (dedicatedNestedFieldKeys.has(key)) {
+      continue;
+    }
+    if (Array.isArray(leftValue) && Array.isArray(rightValue)) {
+      if (
+        leftValue.length !== rightValue.length ||
+        leftValue.some((value, index) => value !== rightValue[index])
+      ) {
+        return false;
+      }
       continue;
     }
     if (
@@ -193,6 +514,7 @@ function areCachedTaskListItemsEquivalent(
       typeof rightValue === "object" &&
       rightValue !== null
     ) {
+      // 未知嵌套字段保守沿用 JSON 比较，保证新增字段仍能触发引用换新。
       if (JSON.stringify(leftValue) !== JSON.stringify(rightValue)) {
         return false;
       }
@@ -257,6 +579,41 @@ function mergeIncomingTaskListItem(params: {
     : nextItem;
 }
 
+// 搜索片段 Record 的专用等价比较，替代原先的整表 JSON.stringify；
+// 键集合相同 + 每键值相等（字符串数组按元素比较）即等价，键序不再参与判断。
+function areSearchSnippetRecordsEquivalent(
+  previous: Record<TaskEntityKey, string> | undefined,
+  next: Record<TaskEntityKey, string> | undefined,
+): boolean {
+  const left = previous ?? {};
+  const right = next ?? {};
+  const leftKeys = Object.keys(left);
+  if (leftKeys.length !== Object.keys(right).length) {
+    return false;
+  }
+  return leftKeys.every((key) => left[key] === right[key]);
+}
+
+function areSearchSnippetListRecordsEquivalent(
+  previous: Record<TaskEntityKey, string[]> | undefined,
+  next: Record<TaskEntityKey, string[]> | undefined,
+): boolean {
+  const left = previous ?? {};
+  const right = next ?? {};
+  const leftKeys = Object.keys(left);
+  if (leftKeys.length !== Object.keys(right).length) {
+    return false;
+  }
+  return leftKeys.every((key) => {
+    const leftSnippets = left[key] ?? [];
+    const rightSnippets = right[key] ?? [];
+    return (
+      leftSnippets.length === rightSnippets.length &&
+      leftSnippets.every((value, index) => value === rightSnippets[index])
+    );
+  });
+}
+
 // republish 内容与现缓存完全等价时，直接跳过整个 setState，
 // 避免 resultsByQueryKey/taskMetaByEntityKey 换新引用引发全列表无效重渲染。
 // fetchedAt/stale 不参与比较（保留旧值不影响正确性，preserve 窗口只会更保守）。
@@ -299,10 +656,14 @@ function isQueryResultEquivalent(params: {
     return false;
   }
   return (
-    JSON.stringify(previous.searchSnippetsByTaskKey ?? null) ===
-      JSON.stringify(params.searchSnippetsByTaskKey ?? null) &&
-    JSON.stringify(previous.searchSnippetListsByTaskKey ?? null) ===
-      JSON.stringify(params.searchSnippetListsByTaskKey ?? null)
+    areSearchSnippetRecordsEquivalent(
+      previous.searchSnippetsByTaskKey,
+      params.searchSnippetsByTaskKey,
+    ) &&
+    areSearchSnippetListRecordsEquivalent(
+      previous.searchSnippetListsByTaskKey,
+      params.searchSnippetListsByTaskKey,
+    )
   );
 }
 
@@ -901,14 +1262,16 @@ export const useTaskQueryCacheStore = create<TaskQueryCacheState>()((set) => ({
       }
 
       const invalidatedWorkspaceKeySet = new Set(workspaceKeys);
+      // 之前用 `queryKey.includes(workspaces=${workspaceKey})` 子串匹配做删除，
+      // workspaceKey 存在前缀关系（如 /home/dev 与 /home/dev2）时会把无辜 workspace 的缓存一并清空。
+      // descriptor.workspaceKeys 与 queryKey 同源，这里改做精确集合包含判断。
       const nextResultsByQueryKey = Object.fromEntries(
-        Object.entries(state.resultsByQueryKey).filter(([queryKey]) => {
-          return ![...invalidatedWorkspaceKeySet].some(
-            (workspaceKey) =>
-              queryKey.includes(`workspaces=${workspaceKey}`) ||
-              queryKey.includes(`|${workspaceKey}`),
-          );
-        }),
+        Object.entries(state.resultsByQueryKey).filter(
+          ([, result]) =>
+            !result.descriptor.workspaceKeys.some((workspaceKey) =>
+              invalidatedWorkspaceKeySet.has(workspaceKey),
+            ),
+        ),
       );
       const nextTaskMetaByEntityKey = Object.fromEntries(
         Object.entries(state.taskMetaByEntityKey).filter(([entityKey]) => {

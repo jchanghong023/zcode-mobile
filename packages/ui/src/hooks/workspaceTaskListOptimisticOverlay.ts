@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { useShallow } from "zustand/react/shallow";
 import type { ZCodeTaskMeta } from "@zcode/shared";
 import type { WorkspaceTabState } from "@/store/tabStore.js";
 import { buildTaskEntityKey, buildTaskWorkspaceKey } from "@/lib/taskQueryCache.js";
@@ -77,38 +78,26 @@ export function useWorkspaceTaskOptimisticOverlayByWorkspaceKey(
     () => JSON.parse(workspaceScopeSignature) as WorkspaceOptimisticScope[],
     [workspaceScopeSignature],
   );
-  const optimisticTaskListSignature = useZCodeSessionStore((state) =>
-    JSON.stringify(
-      workspaceScopes.map((scope) => {
+  // 流式期间 session store 每次 set 都会执行这个 selector。原先对每个 workspace 的全部
+  // optimistic task 逐字段 JSON.stringify 做签名，且签名字段清单漏了 mode/thoughtLevel，
+  // 任务内切换 mode/thoughtLevel 后徽标不刷新。这里改为引用方案：所有写入路径
+  // （task slice / workspace slice 对 optimisticTaskListByTaskId 与
+  // promotedGroupedDraftTaskByTaskId 的更新）都用展开运算符换新 Record 引用，
+  // useShallow 对 [任务表引用, activeTaskId, 草稿提升表引用] 做逐元素浅比较即可捕捉
+  // 任意字段变化（含 mode/thoughtLevel），store set 时不再做全字段序列化。
+  const optimisticOverlayInputRefs = useZCodeSessionStore(
+    useShallow((state) =>
+      workspaceScopes.flatMap((scope) => {
         const workspaceState = selectWorkspaceZCodeState(
           state,
           scope.workspacePath,
           scope.workspaceIdentity,
         );
         return [
-          scope.workspaceKey,
+          workspaceState.optimisticTaskListByTaskId,
           workspaceState.activeTaskId,
-          Object.values(workspaceState.optimisticTaskListByTaskId)
-            .map((task) => {
-              const promotedDraft = workspaceState.promotedGroupedDraftTaskByTaskId[task.taskId];
-              return [
-                task.taskId,
-                task.title,
-                task.createdAt,
-                task.updatedAt,
-                task.status,
-                task.unreadAt,
-                task.provider,
-                task.model,
-                promotedDraft?.createdAt,
-                promotedDraft?.placement.type,
-                promotedDraft?.placement.type === "group" ? promotedDraft.placement.groupId : null,
-              ];
-            })
-            .sort(([leftTaskId], [rightTaskId]) =>
-              String(leftTaskId).localeCompare(String(rightTaskId)),
-            ),
-        ] as const;
+          workspaceState.promotedGroupedDraftTaskByTaskId,
+        ];
       }),
     ),
   );
@@ -132,5 +121,5 @@ export function useWorkspaceTaskOptimisticOverlayByWorkspaceKey(
         ];
       }),
     );
-  }, [optimisticTaskListSignature, workspaceScopes]);
+  }, [optimisticOverlayInputRefs, workspaceScopes]);
 }

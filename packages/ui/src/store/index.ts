@@ -243,13 +243,17 @@ export function createZCodeStore(
     interfaceMode: normalizeInterfaceMode(readSafeLocalStorage(INTERFACE_MODE_STORAGE_KEY)),
     setInterfaceMode: (mode) => {
       const interfaceMode = normalizeInterfaceMode(mode);
-      if (get().interfaceMode !== interfaceMode) {
-        logger.debug("[InterfaceMode] 切换界面模式", {
-          interfaceMode,
-          source: applyingBroadcast ? "broadcast" : "local",
-        });
+      // 等值写入此前也会同步落盘 localStorage 并触发一次 store set；
+      // 广播应用路径（applyingBroadcast 置位）下值本就来自已持久化的发送窗口，
+      // 再次落盘纯属重复写。这里先等值短路，广播期间跳过落盘只更新内存。
+      if (get().interfaceMode === interfaceMode) {
+        return;
       }
-      writeSafeLocalStorage(INTERFACE_MODE_STORAGE_KEY, interfaceMode);
+      logger.debug("[InterfaceMode] 切换界面模式", {
+        interfaceMode,
+        source: applyingBroadcast ? "broadcast" : "local",
+      });
+      if (!applyingBroadcast) writeSafeLocalStorage(INTERFACE_MODE_STORAGE_KEY, interfaceMode);
       set({ interfaceMode });
     },
     // 默认主题统一收敛到 Zai dark，避免首次启动时 store 与其他主题入口表现不一致。
@@ -257,7 +261,11 @@ export function createZCodeStore(
     theme: normalizeThemePreference((readSafeLocalStorage("zcode-theme") as Theme) || "zai-dark"),
     setTheme: (theme: Theme) => {
       const normalizedTheme = normalizeThemePreference(theme);
-      writeSafeLocalStorage("zcode-theme", normalizedTheme);
+      // 同 setInterfaceMode：等值短路；广播应用期间不重复落盘（发送窗口已持久化）。
+      if (get().theme === normalizedTheme) {
+        return;
+      }
+      if (!applyingBroadcast) writeSafeLocalStorage("zcode-theme", normalizedTheme);
       syncSystemThemeListener(normalizedTheme);
       applyTheme(normalizedTheme);
 
@@ -266,7 +274,11 @@ export function createZCodeStore(
 
     locale: readSafeLocalStorage("zcode-locale") || "zh-CN",
     setLocale: (locale: string) => {
-      writeSafeLocalStorage("zcode-locale", locale);
+      // 同 setInterfaceMode：等值短路；广播应用期间不重复落盘。
+      if (get().locale === locale) {
+        return;
+      }
+      if (!applyingBroadcast) writeSafeLocalStorage("zcode-locale", locale);
       set({ locale });
     },
 
@@ -288,25 +300,34 @@ export function createZCodeStore(
     uiFontSizePx: loadUiFontSizePx(),
     setUiFontSizePx: (fontSizePx: number) => {
       const normalizedFontSizePx = normalizeUiFontSizePx(fontSizePx);
-      writeSafeLocalStorage(UI_FONT_SIZE_STORAGE_KEY, String(normalizedFontSizePx));
+      // 同 setInterfaceMode：等值短路；广播应用期间不重复落盘。
+      if (get().uiFontSizePx === normalizedFontSizePx) {
+        return;
+      }
+      if (!applyingBroadcast) {
+        writeSafeLocalStorage(UI_FONT_SIZE_STORAGE_KEY, String(normalizedFontSizePx));
+      }
       applyUiFontSizePx(normalizedFontSizePx);
       set({ uiFontSizePx: normalizedFontSizePx });
     },
-
     performanceMode: loadPerformanceMode(),
     setPerformanceMode: (enabled: boolean) => {
+      // 设置项 setter 统一等值短路：等值重复提交不再同步写 localStorage。
+      if (get().performanceMode === enabled) return;
       writeSafeLocalStorage(PERFORMANCE_MODE_STORAGE_KEY, enabled ? "true" : "false");
       set({ performanceMode: enabled });
     },
 
     notificationEnabled: isTaskNotificationEnabled(),
     setNotificationEnabled: (enabled: boolean) => {
+      if (get().notificationEnabled === enabled) return;
       persistTaskNotificationEnabled(enabled);
       set({ notificationEnabled: enabled });
     },
 
     notificationSoundEnabled: isTaskNotificationSoundPreferenceEnabled(),
     setNotificationSoundEnabled: (enabled: boolean) => {
+      if (get().notificationSoundEnabled === enabled) return;
       persistTaskNotificationSoundEnabled(enabled);
       set({ notificationSoundEnabled: enabled });
     },
@@ -469,7 +490,8 @@ export function createZCodeStore(
 
     applyingBroadcast = true;
     try {
-      // 调用对应的 setter，确保副作用（localStorage、DOM）也执行
+      // 调用对应的 setter：DOM/内存副作用照常执行；localStorage 由发送窗口持久化，
+      // applyingBroadcast 置位期间 setter 会跳过落盘，避免广播回放重复写盘。
       const state = useStore.getState();
       if (field === "theme" && typeof msg.payload === "string") {
         state.setTheme(msg.payload as Theme);

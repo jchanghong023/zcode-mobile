@@ -26,6 +26,9 @@ export function resolveWorkspaceStateKey(
   workspacePath: string,
   workspaceIdentity?: string,
 ): string {
+  // workspace 身份归一规则：identity 去首尾空白后优先，否则回退 path。
+  // tabWorkspaceIdentity.ts 的 isSameWorkspaceTab 是同一“identity 优先于 path”规则的
+  // tab 匹配实现（粒度不同、不可直接复用），两处规则必须同步修改。
   return workspaceIdentity?.trim() || workspacePath;
 }
 

@@ -1,5 +1,6 @@
 /* eslint-disable max-lines -- workspace 行任务列表需要把分片查询、缓存展示和跨端 membership 订阅保持在同一 hook 内，拆分会增加缓存一致性风险。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import type { IServiceAccessor } from "@zcode/services";
 import type { ZCodeWorkspaceEvent } from "@zcode/shared";
 import { logger } from "@/logger.js";
@@ -11,11 +12,18 @@ import {
   buildTaskListCacheDescriptor,
   buildTaskListCacheKeyFromDescriptor,
   buildTaskWorkspaceKey,
+  type CachedTaskListResult,
 } from "@/lib/taskQueryCache.js";
 import {
   markTaskQueryCacheScopesStale,
   useTaskQueryCacheStore,
+  type CachedTaskListMeta,
 } from "@/store/taskQueryCacheStore.js";
+import {
+  useTaskMetaByEntityKeys,
+  useTaskQueryResults,
+  useTaskUnreadOverlayByEntityKeys,
+} from "@/hooks/useTaskQueryCacheSelectors.js";
 import { useRemoteWorkspaceSessionStore } from "@/store/remoteWorkspaceSessionStore.js";
 import {
   isRemoteWorkspaceTarget,
@@ -217,27 +225,31 @@ export function useWorkspaceTaskLists(params: {
     [sessionIdByWorkspaceIdentity, sessionIdByWorkspacePath, sessionsById],
   );
   const setQueryResults = useTaskQueryCacheStore((state) => state.setQueryResults);
-  const resultsByQueryKey = useTaskQueryCacheStore((state) => state.resultsByQueryKey);
-  const taskMetaByEntityKey = useTaskQueryCacheStore((state) => state.taskMetaByEntityKey);
-  const taskUnreadOverlayByEntityKey = useTaskQueryCacheStore(
-    (state) => state.taskUnreadOverlayByEntityKey,
-  );
   const inFlightRequestRef = useRef<WorkspaceTaskListRefreshFlight | null>(null);
   const nextRequestIdRef = useRef(0);
   const rerunRequestedRef = useRef(false);
   const groupCacheRef = useRef<Map<string, WorkspaceTaskListGroup>>(new Map());
-  const taskListVersionSignature = useZCodeSessionStore((state) =>
-    buildWorkspaceTaskListVersionSignature(
-      params.workspaceTabs.map((tab) => {
-        const workspaceKey = buildTaskWorkspaceKey(tab.workspacePath, tab.workspaceIdentity);
-        const workspaceState = selectWorkspaceZCodeState(
-          state,
-          tab.workspacePath,
-          tab.workspaceIdentity,
-        );
-        return [workspaceKey, workspaceState.taskListVersion] as const;
-      }),
+  // 流式期间 session store 每次 set 都会跑这个 selector。原先对全部 workspace×版本做
+  // JSON.stringify 全表签名；这里改为 useShallow 只比较各 workspace 的 taskListVersion
+  // 原始值，签名字符串仅在版本真正变化时重建（输出与原 buildWorkspaceTaskListVersionSignature 一致）。
+  const workspaceTaskListVersions = useZCodeSessionStore(
+    useShallow((state) =>
+      params.workspaceTabs.map(
+        (tab) =>
+          selectWorkspaceZCodeState(state, tab.workspacePath, tab.workspaceIdentity)
+            .taskListVersion,
+      ),
     ),
+  );
+  const taskListVersionSignature = useMemo(
+    () =>
+      buildWorkspaceTaskListVersionSignature(
+        params.workspaceTabs.map((tab, index) => {
+          const workspaceKey = buildTaskWorkspaceKey(tab.workspacePath, tab.workspaceIdentity);
+          return [workspaceKey, workspaceTaskListVersions[index] ?? 0] as const;
+        }),
+      ),
+    [params.workspaceTabs, workspaceTaskListVersions],
   );
   const optimisticTaskOverlayByWorkspaceKey = useWorkspaceTaskOptimisticOverlayByWorkspaceKey(
     params.workspaceTabs,
@@ -331,6 +343,59 @@ export function useWorkspaceTaskLists(params: {
       taskListVersionByWorkspaceKey,
     ],
   );
+  // resultsByQueryKey / taskMetaByEntityKey / taskUnreadOverlayByEntityKey 之前是整表订阅：
+  // 任何 workspace 的写入都会换新大 Record 引用并触发侧栏 hook 树重渲染。
+  // 这里改为按键订阅（useTaskQueryCacheSelectors），只选中当前 queryConfigs 与其
+  // 可见任务相关的条目；store 侧内容等价时保留条目旧引用，因此无关写入不再唤醒本 hook。
+  const queryKeys = useMemo(() => queryConfigs.map((config) => config.queryKey), [queryConfigs]);
+  const queryResults = useTaskQueryResults(queryKeys);
+  const resultsByQueryKey = useMemo(() => {
+    const record: Record<string, CachedTaskListResult> = {};
+    for (const [index, queryKey] of queryKeys.entries()) {
+      const result = queryResults[index];
+      if (result) {
+        record[queryKey] = result;
+      }
+    }
+    return record;
+  }, [queryKeys, queryResults]);
+  const relevantEntityKeys = useMemo(() => {
+    const entityKeys = new Set<string>();
+    for (const result of queryResults) {
+      if (!result) {
+        continue;
+      }
+      for (const taskKey of result.taskKeys) {
+        entityKeys.add(taskKey);
+      }
+      for (const taskKey of result.unreadTaskKeys ?? []) {
+        entityKeys.add(taskKey);
+      }
+    }
+    return [...entityKeys];
+  }, [queryResults]);
+  const taskMetaEntries = useTaskMetaByEntityKeys(relevantEntityKeys);
+  const taskMetaByEntityKey = useMemo(() => {
+    const record: Record<string, CachedTaskListMeta> = {};
+    for (const [index, entityKey] of relevantEntityKeys.entries()) {
+      const meta = taskMetaEntries[index];
+      if (meta) {
+        record[entityKey] = meta;
+      }
+    }
+    return record;
+  }, [relevantEntityKeys, taskMetaEntries]);
+  const unreadOverlayEntries = useTaskUnreadOverlayByEntityKeys(relevantEntityKeys);
+  const taskUnreadOverlayByEntityKey = useMemo(() => {
+    const record: Record<string, number | null> = {};
+    for (const [index, entityKey] of relevantEntityKeys.entries()) {
+      const overlay = unreadOverlayEntries[index];
+      if (overlay !== undefined) {
+        record[entityKey] = overlay;
+      }
+    }
+    return record;
+  }, [relevantEntityKeys, unreadOverlayEntries]);
   const endpointShards = useMemo(() => {
     const shardMap = new Map<
       string,

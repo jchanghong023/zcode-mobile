@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useShallow } from "zustand/react/shallow";
 import type {
   WindowHostControllerTaskListItem,
   ZCodeTaskListKind,
@@ -85,22 +86,31 @@ export function useGlobalTaskList(params: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [workspaceSignature],
   );
-  const taskListVersionSignature = useZCodeSessionStore((state) =>
-    JSON.stringify(
-      params.workspaceTabs
-        .map((tab) => {
-          const workspace = selectWorkspaceZCodeState(
-            state,
-            tab.workspacePath,
-            tab.workspaceIdentity,
-          );
-          return [
-            tab.workspaceIdentity?.trim() || tab.workspacePath,
-            workspace.taskListVersion,
-          ] as const;
-        })
-        .sort(([left], [right]) => left.localeCompare(right)),
+  // 流式期间 session store 每次 set 都会跑这个 selector。原先对全部 workspace×版本做
+  // JSON.stringify 全表签名；这里改为 useShallow 只比较各 workspace 的 taskListVersion
+  // 原始值，签名字符串仅在版本真正变化时重建（输出格式与原实现保持一致）。
+  const workspaceTaskListVersions = useZCodeSessionStore(
+    useShallow((state) =>
+      params.workspaceTabs.map(
+        (tab) =>
+          selectWorkspaceZCodeState(state, tab.workspacePath, tab.workspaceIdentity)
+            .taskListVersion,
+      ),
     ),
+  );
+  const taskListVersionSignature = useMemo(
+    () =>
+      JSON.stringify(
+        params.workspaceTabs
+          .map((tab, index) => {
+            return [
+              tab.workspaceIdentity?.trim() || tab.workspacePath,
+              workspaceTaskListVersions[index] ?? 0,
+            ] as const;
+          })
+          .sort(([leftKey], [rightKey]) => leftKey.localeCompare(rightKey)),
+      ),
+    [params.workspaceTabs, workspaceTaskListVersions],
   );
   const [items, setItems] = useState<GlobalTaskListItem[]>([]);
   const itemsRef = useRef<GlobalTaskListItem[]>(items);

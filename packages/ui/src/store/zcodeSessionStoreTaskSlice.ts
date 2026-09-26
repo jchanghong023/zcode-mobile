@@ -18,14 +18,12 @@ import type {
   ZCodeSessionStoreState,
   TaskUsageState,
 } from "@/store/zcodeSessionStoreTypes.js";
-import { getDefaultWorkspaceState } from "@/store/zcodeSessionStoreTypes.js";
 import { clearPersistedComposerDraft } from "@/lib/chatComposerDraftStorage.js";
 import { areConfigOptionsEquivalent } from "@/lib/configOptionsEquality.js";
 import {
   getTaskRuntimeState,
   getTaskUiState,
   getWorkspaceState,
-  resolveWorkspaceStateKey,
   updateWorkspaceState,
 } from "@/store/zcodeSessionStoreSelectors.js";
 
@@ -174,27 +172,6 @@ function normalizeTaskContextWindow(contextWindow: number | null): number | null
   return Math.floor(contextWindow);
 }
 
-function updateWorkspaceStateForIdentityScopedTaskState(
-  state: ZCodeSessionStoreState,
-  workspacePath: string,
-  workspaceIdentity: string | undefined,
-  updater: (
-    current: ReturnType<typeof getDefaultWorkspaceState>,
-  ) => ReturnType<typeof getDefaultWorkspaceState>,
-): Pick<ZCodeSessionStoreState, "workspaces"> {
-  const workspaceKey = resolveWorkspaceStateKey(workspacePath, workspaceIdentity);
-  if (workspaceKey === workspacePath) {
-    return updateWorkspaceState(state, workspacePath, updater);
-  }
-  const current = state.workspaces[workspaceKey] ?? getDefaultWorkspaceState();
-  return {
-    workspaces: {
-      ...state.workspaces,
-      [workspaceKey]: updater(current),
-    },
-  };
-}
-
 export function createTaskSlice(set: SetFn) {
   return {
     setTaskRuntimeState: (
@@ -255,10 +232,13 @@ export function createTaskSlice(set: SetFn) {
           // 如果继续创建新的 workspace/taskRuntime 对象，React 会被无意义唤醒并造成掉帧。
           return state;
         }
-        return updateWorkspaceStateForIdentityScopedTaskState(
+        // usage/contextWindow 是流式期间最早到达的帧之一。identity 桶若尚不存在，
+        // 必须走 updateWorkspaceState 的 createIdentityWorkspaceStateSeed 一次性迁移种子，
+        // 不能用空默认桶：否则 path 桶的 selectedProvider/configOptions/slashCommands
+        // 会在 identity 桶首次创建时永久丢失（selectors 侧 getWorkspaceState 不再回退合并）。
+        return updateWorkspaceState(
           state,
           workspacePath,
-          workspaceIdentity,
           (current) => ({
             ...current,
             taskRuntimeByTaskId: {
@@ -269,6 +249,7 @@ export function createTaskSlice(set: SetFn) {
               },
             },
           }),
+          workspaceIdentity,
         );
       });
     },
@@ -286,10 +267,11 @@ export function createTaskSlice(set: SetFn) {
         if (currentRuntime.contextWindow === normalizedContextWindow) {
           return state;
         }
-        return updateWorkspaceStateForIdentityScopedTaskState(
+        // 与 setTaskUsage 同理：contextWindow 流式帧先到时也必须走迁移种子建 identity 桶，
+        // 避免空桶吞掉 path 桶的 configOptions/slashCommands 等一次性迁移字段。
+        return updateWorkspaceState(
           state,
           workspacePath,
-          workspaceIdentity,
           (current) => ({
             ...current,
             taskRuntimeByTaskId: {
@@ -302,6 +284,7 @@ export function createTaskSlice(set: SetFn) {
               },
             },
           }),
+          workspaceIdentity,
         );
       });
     },
