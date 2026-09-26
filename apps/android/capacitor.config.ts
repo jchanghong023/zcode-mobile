@@ -7,10 +7,16 @@ import { DEFAULT_ZCODE_ENDPOINT_ORIGIN } from "@zcode/shared/zcodeEndpoint";
 // /api、/ws 的本地拦截豁免由 apps/android 原生层（ZCodeWebViewClient）负责。
 const endpointOrigin = new URL(DEFAULT_ZCODE_ENDPOINT_ORIGIN);
 
+// webDir 支持构建脚本覆盖：scripts/build.mjs 在 cap sync 前把剥离 *.map 后的产物暂存到
+// node_modules/.cache/zcode-android-web-dist，并通过 ZCODE_ANDROID_WEB_DIR 指向它，
+// 避免 80MB+ sourcemap 先拷进 Android assets 再删除；手工运行 cap sync 时没有该
+// 环境变量，走默认的 packages/web/dist（原件始终保留，见 ANDROID.md）。
+const webDir = process.env.ZCODE_ANDROID_WEB_DIR ?? "../../packages/web/dist";
+
 const config: CapacitorConfig = {
   appId: "dev.jchanghong.zcode",
   appName: "ZCode",
-  webDir: "../../packages/web/dist",
+  webDir,
   server: {
     hostname: endpointOrigin.hostname,
     androidScheme: "https",
