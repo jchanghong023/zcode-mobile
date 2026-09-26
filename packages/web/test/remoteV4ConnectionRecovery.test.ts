@@ -64,7 +64,9 @@ test("canceled pairing closes its socket; an established network loss is retryab
   Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: FakeWebSocket });
 
   try {
-    const params = new URLSearchParams("sid=test&hash=test&t=1");
+    // 配对 URL 新鲜度预检上线后，固定旧时间戳会被立即拒绝；
+    // 本用例验证取消与断线重试语义，使用当前时间戳的配对参数。
+    const params = new URLSearchParams(`sid=test&hash=test&t=${Date.now()}`);
     const abort = new AbortController();
     let canceledDisconnects = 0;
     const canceled = connectV4Remote(params, () => canceledDisconnects++, abort.signal);
@@ -94,7 +96,12 @@ test("canceled pairing closes its socket; an established network loss is retryab
         result: {
           workspaces: [
             { kind: "local", workspacePath: "/work" },
-            { kind: "remote", workspacePath: "/other", workspaceIdentity: "host-b", remoteSessionId: "remote-b" },
+            {
+              kind: "remote",
+              workspacePath: "/other",
+              workspaceIdentity: "host-b",
+              remoteSessionId: "remote-b",
+            },
           ],
           mobileViewState: { activeWorkspaceKey: "/work", activeTaskId: "task-a" },
         },

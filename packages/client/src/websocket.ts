@@ -99,7 +99,27 @@ export function connectViaWebSocket(
   });
 }
 
-export function connectViaProtocol(protocol: IMessagePassingProtocol): IServiceAccessor {
+/**
+ * 在 RemoteServiceAccess 之上暴露 dispose 句柄。
+ *
+ * 修复 dispose 契约破裂：remoteWorkspaceSessionStore 依赖 session?.dispose 把在途
+ * RPC fail-closed（reject），否则换代后 in-flight Promise 会永久悬置。这里把底层
+ * ChannelClient 的 dispose 透出，同时保持返回值在结构上兼容 IServiceAccessor，
+ * 现有把返回值直接当服务访问器使用的调用点不受影响。
+ */
+class DisposableRemoteServiceAccess extends RemoteServiceAccess {
+  constructor(private readonly channelClient: ChannelClient) {
+    super(channelClient);
+  }
+
+  dispose(reason?: Error): void {
+    this.channelClient.dispose(reason);
+  }
+}
+
+export function connectViaProtocol(
+  protocol: IMessagePassingProtocol,
+): IServiceAccessor & { dispose(reason?: Error): void } {
   const client = new ChannelClient(protocol);
-  return new RemoteServiceAccess(client);
+  return new DisposableRemoteServiceAccess(client);
 }

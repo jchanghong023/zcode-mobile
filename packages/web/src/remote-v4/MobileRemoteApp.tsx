@@ -16,6 +16,9 @@ import {
   RESUME_PROBE_AFTER_MS,
   RESUME_PROBE_TIMEOUT_MS,
   retryDelayMs,
+  HEARTBEAT_INTERVAL_MS,
+  HEARTBEAT_TIMEOUT_MS,
+  HEARTBEAT_MAX_CONSECUTIVE_FAILURES,
 } from "./connectionRecovery.js";
 import "./mobile.css";
 import { buildMobileRemoteWorkspaceTabs } from "./workspaceTabs.js";
@@ -141,6 +144,9 @@ export function MobileRemoteApp({ params, platform }: Props) {
     registerRemoteWorkspaceSession({
       sessionId: remoteSessionIdOf(next),
       services: next.services,
+      // dispose 契约：store 注销/换代时经此把在途 RPC fail-closed（ChannelClient
+      // reject），避免 provider sync 的 in-flight Promise 永久悬置占用 workspace key。
+      dispose: (reason?: Error) => next.services.dispose(reason),
     });
     const sessionRegistry = useRemoteWorkspaceSessionStore.getState();
     if (next.bridge.workspaceIdentity) {
@@ -207,6 +213,50 @@ export function MobileRemoteApp({ params, platform }: Props) {
     [replaceStaleConnection],
   );
 
+  // 前台保活：visibilitychange 探测只覆盖"后台 ≥15s"场景；前台半开连接（NAT 超时、
+  // relay 单向断开）下 WebSocket 仍报 OPEN 但 RPC 永不往返。页面可见时周期发轻量
+  // RPC 测 RTT，连续超时即复用 replaceStaleConnection 换连接。页面隐藏时暂停，
+  // 避免与后台恢复探测（resumeConnection/probeConnection）相互干扰。
+  useEffect(() => {
+    if (!connection) return;
+    let stopped = false;
+    let consecutiveFailures = 0;
+    const intervalId = window.setInterval(() => {
+      if (stopped || document.hidden) return;
+      const current = activeConnection.current;
+      // 非 OPEN/已换代的连接由 close 事件与 resume 路径处理，心跳不重复介入。
+      if (current !== connection || !current.isOpen()) return;
+      // 与后台恢复探测互斥：探测已在途时跳过本轮，避免重复打点与误判。
+      if (probingConnection.current === current) return;
+      let pingSettled = false;
+      let pingTimeout: number | null = null;
+      const finishPing = (failed: boolean) => {
+        if (pingSettled) return;
+        pingSettled = true;
+        if (pingTimeout !== null) window.clearTimeout(pingTimeout);
+        if (stopped || activeConnection.current !== connection) return;
+        if (!failed) {
+          consecutiveFailures = 0;
+          return;
+        }
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= HEARTBEAT_MAX_CONSECUTIVE_FAILURES) {
+          replaceStaleConnection(connection);
+        }
+      };
+      pingTimeout = window.setTimeout(() => finishPing(true), HEARTBEAT_TIMEOUT_MS);
+      current.services.settingService.get().then(
+        // 任何响应（含 RPC 错误响应）都证明链路可往返，不计失败。
+        () => finishPing(false),
+        () => finishPing(false),
+      );
+    }, HEARTBEAT_INTERVAL_MS);
+    return () => {
+      stopped = true;
+      window.clearInterval(intervalId);
+    };
+  }, [connection, replaceStaleConnection]);
+
   useEffect(() => {
     mounted.current = true;
     const updateTab = () => setTab(currentTab());
@@ -251,8 +301,7 @@ export function MobileRemoteApp({ params, platform }: Props) {
       const target = event.detail;
       if (
         current.bridge.workspacePath === target.workspacePath &&
-        (current.bridge.workspaceIdentity ?? undefined) ===
-          (target.workspaceIdentity ?? undefined)
+        (current.bridge.workspaceIdentity ?? undefined) === (target.workspaceIdentity ?? undefined)
       ) {
         return;
       }
@@ -351,7 +400,10 @@ export function MobileRemoteApp({ params, platform }: Props) {
         </div>
       )}
       {selectionError ? (
-        <div role="alert" className="absolute inset-x-3 top-3 z-50 rounded-lg border border-border bg-surface px-3 py-2 text-ui-sm text-foreground">
+        <div
+          role="alert"
+          className="absolute inset-x-3 top-3 z-50 rounded-lg border border-border bg-surface px-3 py-2 text-ui-sm text-foreground"
+        >
           {selectionError}
         </div>
       ) : null}

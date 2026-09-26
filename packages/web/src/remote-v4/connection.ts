@@ -53,6 +53,43 @@ interface RelayMessage {
   payload?: Record<string, unknown>;
 }
 
+/**
+ * 配对 URL 新鲜度窗口：桌面端二维码生成时间早于该值即拒绝连接。
+ * 与握手 30s 超时同量级放宽到 5 分钟，容忍扫码延迟与小幅时钟偏差；
+ * 过期配对无法通过 relay 鉴权，提前失败可避免用户等待无意义的握手超时。
+ */
+const PAIRING_MAX_AGE_MS = 5 * 60_000;
+
+/**
+ * relay `type: "error"` 错误码 → 面向用户的中文可操作文案。
+ * retryable=false 表示需重新配对/用户介入；true 表示可自动重连。
+ * 未收录的错误码保留原始 code，便于检索 relay 侧日志。
+ */
+const RELAY_ERROR_MESSAGES: Record<string, { message: string; retryable: boolean }> = {
+  pair_expired: { message: "配对已过期，请在桌面端重新生成二维码后再试", retryable: false },
+  pair_not_found: {
+    message: "配对码无效或已失效，请在桌面端重新生成二维码",
+    retryable: false,
+  },
+  sid_invalid: { message: "配对设备标识无效，请在桌面端重新生成二维码", retryable: false },
+  auth_failed: { message: "配对验证失败，请重新扫码配对", retryable: false },
+  auth_timeout: { message: "配对验证超时，请重试或重新扫码配对", retryable: false },
+  rate_limited: { message: "连接过于频繁，请稍后重试", retryable: true },
+  server_busy: { message: "服务暂时繁忙，请稍后重试", retryable: true },
+  relay_unavailable: { message: "中继服务暂不可用，请稍后重试", retryable: true },
+  bridge_unavailable: { message: "桌面端连接已断开，请确认桌面端在线后重试", retryable: true },
+};
+
+function relayError(code: string | undefined): Error {
+  const key = code ?? "unknown";
+  const known = RELAY_ERROR_MESSAGES[key];
+  if (known) {
+    return new RemoteConnectionError(`${known.message}（relay ${key}）`, known.retryable);
+  }
+  // 未知错误码：原文透出便于检索，默认按可重试处理（网络类中继错误占多数）。
+  return new RemoteConnectionError(`远端中继错误：${key}，请稍后重试`, true);
+}
+
 const textEncoder = new TextEncoder();
 export function parseV4Pairing(params: URLSearchParams): Pairing | null {
   const sid = params.get("sid")?.trim();
@@ -66,6 +103,11 @@ export function parseV4Pairing(params: URLSearchParams): Pairing | null {
     ...(params.get("mid") ? { mid: params.get("mid")! } : {}),
     ...(params.get("app_version") ? { appVersion: params.get("app_version")! } : {}),
   };
+}
+
+/** t 参数兼容秒/毫秒两种精度：阈值 1e12 以上视为毫秒级 epoch。 */
+function pairingTimestampMs(timestamp: number): number {
+  return timestamp > 1e12 ? timestamp : timestamp * 1000;
 }
 
 function workspaceKey(workspace: Workspace): string {
@@ -95,10 +137,16 @@ export async function connectV4Remote(
     error.name = "AbortError";
     throw error;
   }
+  // 配对新鲜度预检：过期二维码无法通过 relay 鉴权，立即返回明确错误，
+  // 避免用户等待无意义的 30s 握手超时。手机时钟略超前不视为过期。
+  if (Date.now() - pairingTimestampMs(pairing.timestamp) > PAIRING_MAX_AGE_MS) {
+    throw new RemoteConnectionError("二维码已过期，请在桌面端重新生成", false);
+  }
   const url = new URL(`${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws`);
   if (pairing.mid) url.searchParams.set("mid", pairing.mid);
   const socket = new WebSocket(url);
   let rpc: V4RpcBridge | undefined;
+  let rpcServices: ReturnType<typeof connectViaProtocol> | undefined;
   let paired = false;
   let settled = false;
   let disposed = false;
@@ -131,6 +179,7 @@ export async function connectV4Remote(
     if (disposed) return;
     disposed = true;
     window.clearTimeout(timeout);
+    rpcServices?.dispose();
     rpc?.dispose();
     socket.close();
     if (!settled) {
@@ -147,6 +196,9 @@ export async function connectV4Remote(
     disposed = true;
     signal?.removeEventListener("abort", onAbort);
     window.clearTimeout(timeout);
+    // 先终结 ChannelClient（在途 RPC 立即 fail-closed reject），再关桥与 socket；
+    // 否则断线后挂起请求只能干等 30s 请求超时。
+    rpcServices?.dispose();
     rpc?.dispose();
     socket.close();
     if (settled) {
@@ -209,7 +261,7 @@ export async function connectV4Remote(
         return;
       }
       if (message.type === "error") {
-        fail(new Error(`Remote relay error: ${message.code ?? "unknown"}`));
+        fail(relayError(message.code));
         return;
       }
       if (message.type !== "data" || !isRecord(message.payload)) return;
@@ -229,7 +281,8 @@ export async function connectV4Remote(
           ? available.find(
               (item) =>
                 item.workspacePath === requested.workspacePath &&
-                (item.workspaceIdentity ?? undefined) === (requested.workspaceIdentity ?? undefined),
+                (item.workspaceIdentity ?? undefined) ===
+                  (requested.workspaceIdentity ?? undefined),
             )
           : (available.find((item) => workspaceKey(item) === preferred?.activeWorkspaceKey) ??
             available[0]);
@@ -265,11 +318,16 @@ export async function connectV4Remote(
           return;
         }
         rpc = new V4RpcBridge(bridge, sendPayload);
+        // 桥接层检测到序号空洞/组装超时/出站积压超限时 fail-closed：走统一的
+        // close/error 路径断开，由上层自动重连 + re-pair replay 恢复。
+        rpc.onFatalError((error) => fail(error));
+        const services = connectViaProtocol(rpc.protocol);
+        rpcServices = services;
         settled = true;
         signal?.removeEventListener("abort", onAbort);
         window.clearTimeout(timeout);
         resolveConnection({
-          services: connectViaProtocol(rpc.protocol),
+          services,
           bridge,
           // bootstrap 全量列表 + 桥接项置顶；顺序供项目页展示与去重使用。
           availableWorkspaces: [
@@ -287,6 +345,8 @@ export async function connectV4Remote(
           dispose: () => {
             disposed = true;
             signal?.removeEventListener("abort", onAbort);
+            // dispose 契约：先 fail-closed 在途 RPC（ChannelClient reject），再关桥与 socket。
+            rpcServices?.dispose();
             rpc?.dispose();
             socket.close();
           },
