@@ -153,17 +153,21 @@ async function driveHandshake(
   return open.bridgeSessionId;
 }
 
-test("stale pairing timestamp rejects immediately with an actionable non-retryable error", async () => {
+test("stale pairing timestamp still connects; expiry is the relay's call, not a local precheck", async () => {
+  // 回归锁：桌面端复制的有效链接曾被客户端 5 分钟新鲜度预检误拒（"二维码已过期"）。
+  // 配对时效由 relay 权威裁决，10 分钟前（秒级精度）的时间戳必须照常发起连接。
   const staleSeconds = Math.floor(Date.now() / 1000) - 600;
-  await assert.rejects(
-    connectV4Remote(new URLSearchParams(`sid=s&hash=h&t=${staleSeconds}`), () => {}),
-    (error: unknown) => {
-      assert.ok(error instanceof Error);
-      assert.match(error.message, /二维码已过期/);
-      assert.equal(isRetryableRemoteError(error), false);
-      return true;
-    },
-  );
+  await withFakeWebSocket(async (sockets) => {
+    const connected = connectV4Remote(
+      new URLSearchParams(`sid=s&hash=h&t=${staleSeconds}`),
+      () => {},
+    );
+    const socket = sockets.at(-1)!;
+    await driveHandshake(socket);
+    const session = await connected;
+    assert.equal(session.isOpen(), true);
+    session.dispose();
+  });
 });
 
 test("known relay error codes map to actionable Chinese copy; unknown codes stay retryable", async () => {

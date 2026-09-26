@@ -54,16 +54,13 @@ interface RelayMessage {
 }
 
 /**
- * 配对 URL 新鲜度窗口：桌面端二维码生成时间早于该值即拒绝连接。
- * 与握手 30s 超时同量级放宽到 5 分钟，容忍扫码延迟与小幅时钟偏差；
- * 过期配对无法通过 relay 鉴权，提前失败可避免用户等待无意义的握手超时。
- */
-const PAIRING_MAX_AGE_MS = 5 * 60_000;
-
-/**
  * relay `type: "error"` 错误码 → 面向用户的中文可操作文案。
  * retryable=false 表示需重新配对/用户介入；true 表示可自动重连。
  * 未收录的错误码保留原始 code，便于检索 relay 侧日志。
+ *
+ * 注意：客户端不做配对时间戳本地预检。此前曾按"链接 5 分钟过期"的假设预检 t，
+ * 实测桌面端复制的有效链接被误拒（链接真实有效期由 relay 权威裁决，客户端无凭据
+ * 判定），过期配对由 relay 返回错误码经下方映射提示，语义正确且不误伤。
  */
 const RELAY_ERROR_MESSAGES: Record<string, { message: string; retryable: boolean }> = {
   pair_expired: { message: "配对已过期，请在桌面端重新生成二维码后再试", retryable: false },
@@ -105,11 +102,6 @@ export function parseV4Pairing(params: URLSearchParams): Pairing | null {
   };
 }
 
-/** t 参数兼容秒/毫秒两种精度：阈值 1e12 以上视为毫秒级 epoch。 */
-function pairingTimestampMs(timestamp: number): number {
-  return timestamp > 1e12 ? timestamp : timestamp * 1000;
-}
-
 function workspaceKey(workspace: Workspace): string {
   return workspace.workspaceIdentity?.trim() || workspace.workspacePath;
 }
@@ -137,11 +129,8 @@ export async function connectV4Remote(
     error.name = "AbortError";
     throw error;
   }
-  // 配对新鲜度预检：过期二维码无法通过 relay 鉴权，立即返回明确错误，
-  // 避免用户等待无意义的 30s 握手超时。手机时钟略超前不视为过期。
-  if (Date.now() - pairingTimestampMs(pairing.timestamp) > PAIRING_MAX_AGE_MS) {
-    throw new RemoteConnectionError("二维码已过期，请在桌面端重新生成", false);
-  }
+  // 配对时效由 relay 权威判定（过期会返回错误码经 relayError 映射提示）；
+  // 客户端本地预检会因设备时钟偏差或对链接有效期语义的误判而拒掉有效链接。
   const url = new URL(`${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws`);
   if (pairing.mid) url.searchParams.set("mid", pairing.mid);
   const socket = new WebSocket(url);
