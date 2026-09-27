@@ -23,6 +23,7 @@ import { executionOutputPreviewSchema } from "../execution-output-preview.js";
 import { z } from "zod";
 export * from "../process-diagnostic.js";
 import { errorAttributionSchema } from "../zcode-protocol-v4/snapshot.js";
+import { workspaceConfigOptionSchema } from "../zcode-protocol-v4/workspace-config.js";
 import { modelSelectionSchema } from "../model-selection.js";
 import { completeModelPropertiesDataSchema } from "../model-config.js";
 import { accountProviderUnavailableReasonSchema } from "../account-provider-state.js";
@@ -2003,6 +2004,8 @@ export const zcodeWorkspacePresentationSchema = z
     workspace: zcodeWorkspaceRefSchema,
     mode: zcodeSessionModeSchema,
     slashCommands: z.array(zcodeSlashCommandSchema),
+    /** 桌面 OmpCode（omp 核心）的初始目录快照；后续更新仍走 workspace-config topic。 */
+    configOptions: z.array(workspaceConfigOptionSchema).optional(),
   })
   .strict();
 export type ZCodeWorkspacePresentation = z.infer<typeof zcodeWorkspacePresentationSchema>;

@@ -94,8 +94,9 @@ import {
 import type { ModelSelectionSource } from "@/v4/composer/V4ComposerToolbar.js";
 import { formatModelChangeLabel } from "@/v4/composer/modelTriggerDisplay.js";
 import { resolveAppFollowupMode } from "@/v4/composer/followupModeSettings.js";
+import { readOmpModelCatalog } from "@/v4/composer/ompModelCatalog.js";
 import {
-  createComposerSubmissionConfig,
+  createOmpComposerSubmissionConfig,
   type ComposerSubmissionConfig,
 } from "@/v4/composer/composerSubmissionConfig.js";
 import { useDraftSessionPrewarm } from "@/v4/composer/useDraftSessionPrewarm.js";
@@ -1315,13 +1316,20 @@ export function SessionPane({
     useZCodeSessionStore.getState().invalidateDraftRuntime(workspacePath, workspaceIdentity);
   }, [draftConfigRef, modelSelectionView?.revision, sessionId, workspaceIdentity, workspacePath]);
   const recommendStartPlan = useStartPlanRecommendation(modelSelectionView);
+  // 自建中继远控（REMOTE.md）：模型事实源是桌面 OmpCode（omp 核心）经
+  // workspace-config topic 下发的 omp 模型目录，不再查手机端 Provider 目录
+  // （forkZcode Host 的 root model-selection view 恒为空，旧门禁会永久禁用发送）。
+  const ompCatalog = useMemo(
+    () => readOmpModelCatalog(workspaceConfigOptions),
+    [workspaceConfigOptions],
+  );
   const createSubmissionFromComposer = useCallback(
-    () => createComposerSubmissionConfig(draftConfigRef.current, modelSelectionView),
-    [draftConfigRef, modelSelectionView],
+    () => createOmpComposerSubmissionConfig(draftConfigRef.current, ompCatalog),
+    [draftConfigRef, ompCatalog],
   );
   const composerSubmissionReady = useMemo(
-    () => createComposerSubmissionConfig(draftConfig, modelSelectionView) !== null,
-    [draftConfig, modelSelectionView],
+    () => createOmpComposerSubmissionConfig(draftConfig, ompCatalog) !== null,
+    [draftConfig, ompCatalog],
   );
   const codingPlanUpgradeDialog = useOptionalCodingPlanUpgradeDialog();
   const openSettingsTab = useOptionalTabStore((state) => state.openSettingsTab);

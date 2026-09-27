@@ -4,7 +4,7 @@
 
 ## 配对、桥接与状态所有权
 
-- 本地 Web 入口校验 sid、hash、t，通过官方同源 /ws 完成 challenge 鉴权。配对成功后获取窗口 bootstrap，在可桥接工作区中选择当前项，桥接请求使用唯一 ID 与代次。
+- 本地 Web 入口校验链接格式中的 sid、hash、t，通过同源 /ws 连接中继完成握手。中继不再固定为官方服务，改为用户自建：桌面 OmpCode 内嵌 relay 经 frp 隧道公网暴露（8.137.101.112:443 → 桌面本机 127.0.0.1:8765），接入模型为无鉴权开放接入——进程存活即可连接，sid/hash 仅为链接格式占位值，relay 不校验；手机端 remote-v4 协议实现保持零改动，由 relay 兼容手机端现有握手帧形状。配对成功后获取窗口 bootstrap，在可桥接工作区中选择当前项，桥接请求使用唯一 ID 与代次。
 - 配对链接自带时间戳仅供诊断；配对时效由 relay 权威判定，客户端不做本地新鲜度预检——预检曾因"链接 5 分钟过期"的错误假设把桌面端复制的有效链接误拒为已过期。relay 拒绝码映射为可操作提示，并区分“可重试”与“需重新配对”两类，未知码保留原文便于检索。
 - 桥接就绪后复用现有客户端服务代理和 Root UI，可靠 RPC 帧必须保持顺序与连接代次；服务绑定当前 workspaceIdentity，UI 能读取工作区、任务并收发消息。
 - 远控入口唯一持有 relay WebSocket、配对状态、工作区桥接与帧序号；页面只消费服务代理。连接服务仅在当前桥接有效时注册，断开或换代时注销，不能遗留指向旧连接的服务或让聊天永久停留在等待状态。
@@ -36,5 +36,7 @@
 2. 手机项目/聊天切换不增加配对次数，项目列表迟到不抢焦点；同路径不同远端项目都存在，选择其他可桥接项目后消息确实发往对应工作区，桥接失败可见并可重试。
 3. 模拟后台停留、断网和恢复：后台无持续重连，回前台无需点击即恢复；旧连接迟到响应不能覆盖当前连接。失效配对链接显示错误且停止自动重试。
 4. 手机侧栏与聊天布局符合上述要求，桌面及普通 Web 路径不回归；文件保存按 ANDROID.md 验收。
+
+自建中继聊天/子代理适配后的状态（2026-09-27）：内嵌 relay（OmpCode）+ frp 公网链路的握手、bootstrap、桥接、RPC 往返、手机项目列表渲染已实测通过（模拟器 API 36、真实网络）；remoteControlled 模式（跳过登录门禁与启动 OAuth 恢复）已实现。此前的聊天模型门禁已修复：`zcodeWorkspacePresentationSchema` 增加 `configOptions` 可选字段承接 Host omp 目录（285 模型 + thought_level 六档），`workspacePrepareRpc` 水合回写 `mergeOmpWorkspaceConfigOptions`，`useDraftModelReadinessGate` 停用官方 provider readiness 门禁（模型可用性由 omp 目录门禁承担），V4ComposerToolbar 换用 omp catalog 分组（forkZcode 对应文件 1:1 搬运 + 保留 isMobileViewport）。三项 E2E 已在模拟器实测：项目列表（3 工作区+历史任务）、聊天（发送 → glm-5.3-flash/thought=low → 回复按指令渲染）、子代理（消息流 live 渲染「SubAgent · running」→ 完成态展开「SubAgent · success」→ 主回复整合结果）。GPT-6-Luna 的选择与 thought=low 切换 UI 全部可用（锚点确认），但推理请求被桌面侧 omp 后端拒绝（首次 "Encountered invalidated oauth token for user"，重试 "Model not found: openai-codex/gpt-6-luna"，同供应商 GPT-6-Sol 同样 Model not found）——属后端账号对 openai-codex 系模型的凭据/权益限制，非手机端缺陷；恢复 luna 推理需在桌面端重新完成该供应商授权。模拟器框架劣化场景（zygote D 态、activity 无法 spawn、陈旧 AUTH_FAILED 错误屏）经整机重启 + CA 重注入 + 深链重进后恢复正常，属环境故障不视为回归。
 
 已有实现；仓库有项目列表去重 UT，使用 FakeWebSocket 的连接取消、断线和重试分类测试，以及本轮新增的 RPC 超时/发送失败/帧跳号/出站上限、配对新鲜度与 relay 错误映射、订阅恢复状态机决策表、缓存失效精确匹配与陈旧响应防护等 UT。本轮改动已通过 typecheck/lint/全部 UT、web 构建与 Android 模拟器实测：relay 错误映射（AUTH_FAILED → 可读文案 + 重试）、深链单次带参导航在官方 relay 真实网络下验证通过；配对预检误拒（桌面复制链接提示"二维码已过期"）已修复为 relay 权威判定并以"老时间戳照常连接"UT 回归锁定；心跳换连接、RPC 超时在真实中继的端到端行为与桌面 Host 完整配对链路未验证，不能据源码判定已验收。

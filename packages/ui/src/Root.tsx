@@ -172,6 +172,7 @@ function RootInner({
   supportsEmbeddedBrowser: explicitSupportsEmbeddedBrowser,
   allowRemoteWorkspace = true,
   initialWorkspaceLoadingFallback,
+  remoteControlled = false,
 }: RootProps) {
   useEffect(() => {
     setMcpStorePlatform(platform);
@@ -444,8 +445,10 @@ function RootInner({
     modelSelectionViewHydrated:
       rootProviderAvailability.hydrated || rootModelSelectionRead.state.status === "error",
   });
+  // v4 远控模式：账号与 Provider 归桌面 Host，本端登录入口守卫必须整体禁用，
+  // 否则自建中继下官方 API 不可达会被判定为"未登录无可用 Provider"而误开登录页。
   const providerAvailabilityLoginEntryGuardEnabled =
-    shouldEnableProviderAvailabilityLoginEntryGuard();
+    !remoteControlled && shouldEnableProviderAvailabilityLoginEntryGuard();
   const { startupCheckCompleted: providerAvailabilityStartupCheckCompleted } =
     useProviderAvailabilityLoginEntryGuard({
       enabled: providerAvailabilityLoginEntryGuardEnabled,
@@ -716,6 +719,7 @@ function RootInner({
   }, [platform]);
 
   useRootOAuthEffects({
+    skipStartupRestore: remoteControlled,
     accountIntentKey: JSON.stringify([
       user?.id,
       appSettings?.providerFamilyDomain,

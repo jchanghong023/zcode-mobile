@@ -656,6 +656,13 @@ export interface IPlatformService {
 
   /** 使用系统默认应用打开本地文件；普通 Web 平台返回 unsupported。 */
   openExternalFile?(path: string): Promise<{ success: boolean; error?: string }>;
+  /**
+   * 自建中继远控（REMOTE.md）：读取桌面端 omp modelRoles（role → provider/model:level）。
+   * 桌面平台实现；手机/Web 平台缺省不实现，计划角色切换随之禁用。
+   */
+  readOmpModelRoles?(): Promise<
+    { success: true; roles: { role: string; value: string }[] } | { success: false; error: string }
+  >;
 
   /** 打开 ZCode Computer Use 的完整权限引导。Desktop only。 */
   openCuaPermissionOnboarding?(

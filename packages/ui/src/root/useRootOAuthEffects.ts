@@ -92,6 +92,7 @@ async function handleOAuthCallbackSuccess(params: {
 }
 
 export function useRootOAuthEffects({
+  skipStartupRestore,
   accountIntentKey,
   platform,
   services,
@@ -105,6 +106,8 @@ export function useRootOAuthEffects({
   markOAuthSuccess,
   onReauthenticationRequired,
 }: {
+  /** v4 远控模式跳过启动 OAuth 会话恢复（账号归桌面 Host，官方 API 经自建中继不可达）。 */
+  skipStartupRestore?: boolean;
   accountIntentKey: string;
   platform: IPlatformService;
   services: IServiceAccessor;
@@ -126,6 +129,14 @@ export function useRootOAuthEffects({
   const oauthLoginSuccessOwnerRef = useRef<"polling" | "deep-link" | null>(null);
 
   useEffect(() => {
+    // v4 远控模式：本端不持有登录态，跳过启动恢复，避免必然失败的 restore
+    // 把 UI 带入登录/过期提示流程。StoreProvider 以 initialIsRestoringOAuthSession=true
+    // 起始，正常路径由 restore 收尾复位；这里必须同步复位，否则启动门禁
+    // （shouldBlockRootRender 等待 isRestoringOAuthSession=false）永久空白。
+    if (skipStartupRestore) {
+      setIsRestoringOAuthSession(false);
+      return;
+    }
     let disposed = false;
     async function restoreOAuthSessionInBackground() {
       logger.info("[Root] 后台启动 OAuth 本地会话恢复");
@@ -192,6 +203,8 @@ export function useRootOAuthEffects({
   }, [
     intl,
     onReauthenticationRequired,
+    setIsRestoringOAuthSession,
+    skipStartupRestore,
     refreshAppSettings,
     refreshProviderState,
     requestAlert,

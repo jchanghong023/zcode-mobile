@@ -373,6 +373,7 @@ export function MobileRemoteApp({ params, platform }: Props) {
               initialTaskId={connection.bridge.initialTaskId}
               initialWorkspaceTabs={initialWorkspaceTabs}
               restoreSession={false}
+              remoteControlled
               allowOpenWorkspace={false}
               allowRemoteWorkspace={false}
               supportsSettings={false}

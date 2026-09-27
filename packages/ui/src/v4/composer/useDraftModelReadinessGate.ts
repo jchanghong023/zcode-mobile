@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { isZCodeAgentProvider, ZCODE_AGENT_PROVIDER, type ZCodeProvider } from "@zcode/shared";
+import { ZCODE_AGENT_PROVIDER, type ZCodeProvider } from "@zcode/shared";
 import type { IModelSelectionService, ModelSelectionView } from "@zcode/services";
 import {
   buildModelConfigMissingUiError,
@@ -49,7 +49,10 @@ export function useDraftModelReadinessGate(params: {
   const { workspacePath, workspaceIdentity, provider, sessionId, modelSelectionService } = params;
   const workspaceKey = workspaceIdentity?.trim() || workspacePath;
   const displayProvider = provider ?? ZCODE_AGENT_PROVIDER;
-  const enabled = sessionId === null && isZCodeAgentProvider(displayProvider);
+  // 自建中继远控（REMOTE.md）：Host 是桌面 OmpCode（omp 核心），root 级 provider
+  // registry 恒为空 providers。官方 readiness 门禁停用，模型可用性改由 workspace
+  // presentation 水合出的 omp 目录门禁（createOmpComposerSubmissionConfig）承担。
+  const enabled = false;
   const gateKey = `${workspaceKey}\u0000${displayProvider}`;
   const [state, setState] = useState<DraftModelReadinessState>(() => ({
     gateKey,

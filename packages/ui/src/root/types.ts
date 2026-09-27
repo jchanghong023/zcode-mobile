@@ -44,6 +44,12 @@ export interface RootProps {
   allowRemoteWorkspace?: boolean;
   /** 非桌面入口初始 workspace 注入前继续展示的 loading，桌面端不使用 */
   initialWorkspaceLoadingFallback?: ReactNode;
+  /**
+   * Android v4 远控模式：账号与 Provider 归桌面 Host 所有，本端不持有登录态，
+   * 跳过 provider 可用性登录入口守卫与启动 OAuth 本地会话恢复（自建中继下
+   * 官方 API 不可达，恢复必然失败并误开登录页）。
+   */
+  remoteControlled?: boolean;
   /** Assistant code-comment 卡片灰度；默认关闭，关闭时保留原始 directive。 */
   assistantCodeCommentCardsEnabled?: boolean;
 }

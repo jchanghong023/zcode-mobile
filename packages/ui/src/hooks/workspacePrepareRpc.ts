@@ -9,6 +9,7 @@ import { type ZCodeProvider, type ZCodeWorkspacePrepareResult } from "@zcode/sha
 import { getChatErrorMessage } from "@/lib/chatPrepareError.js";
 import { logger } from "@/logger.js";
 import { zcodeWorkspacePresentationToConfigOptions } from "@/lib/zcodeSessionProjection.js";
+import { mergeOmpWorkspaceConfigOptions } from "@/lib/ompWorkspaceConfigOptions.js";
 
 export async function prepareWorkspaceWithZCodeSessionService(params: {
   workspacePath: string;
@@ -41,7 +42,12 @@ export async function prepareWorkspaceWithZCodeSessionService(params: {
   }
 
   const readPresentationDurationMs = Date.now() - startedAt;
-  const configOptions = zcodeWorkspacePresentationToConfigOptions(presentation.mode);
+  // 自建中继远控（REMOTE.md）：Host（桌面 OmpCode）在 presentation 里同时返回 omp
+  // 模型目录快照；mode 投影只补模式项，不能丢掉目录再让 UI 等不到候选。
+  const configOptions = mergeOmpWorkspaceConfigOptions(
+    presentation.configOptions ?? [],
+    zcodeWorkspacePresentationToConfigOptions(presentation.mode),
+  );
   const totalDurationMs = Date.now() - startedAt;
   logger.info("[zcode-workspace-presentation] readWorkspacePresentation done", {
     workspacePath: params.workspacePath,
