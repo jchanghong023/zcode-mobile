@@ -69,3 +69,6 @@ packages/desktop/.e2e-artifacts/
 packages/desktop/.e2e-cache/
 packages/desktop/.e2e-network-capture/
 .zcode-runtime/
+
+# 手机远控 E2E 本地调试资产（含配对哈希、logcat/截图转储），不入库。
+.zcode-tmp/
