@@ -1,11 +1,13 @@
-import { URL } from "node:url";
 import type { CapacitorConfig } from "@capacitor/cli";
-import { DEFAULT_ZCODE_ENDPOINT_ORIGIN } from "@zcode/shared/zcodeEndpoint";
 
-// WebView 以官方线上同源（https://zcode.z.ai）运行本地打包的 packages/web 产物：
-// 相对路径网络请求（/ws、/api/*）与 OAuth redirect_uri 不改 packages/ 源码即可指向官方服务。
-// /api、/ws 的本地拦截豁免由 apps/android 原生层（ZCodeWebViewClient）负责。
-const endpointOrigin = new URL(DEFAULT_ZCODE_ENDPOINT_ORIGIN);
+// 自建中继公网入口固定为 https://8.137.101.112（frps 443 → frpc → 桌面 OmpCode 内嵌
+// relay 127.0.0.1:8765），无鉴权开放接入：WebView 以该地址为同源运行本地打包的
+// packages/web 产物，页面相对路径 /ws（手机远控中继 WebSocket）由此指向自建中继，
+// 手机端 remote-v4 协议实现零改动（由 relay 兼容现有握手帧形状）。
+// /api、OAuth（chat.z.ai、bigmodel.cn）仍走官方服务，不改造；/api、/ws 的本地拦截
+// 豁免由 apps/android 原生层（ZCodeWebViewClient）按同源 host 放行。
+// 中继 TLS 为桌面端自签证书：debug 构建通过 network_security_config 信任用户 CA
+// （安装一次桌面导出的 CA 证书）接入，release 不信任。
 
 // webDir 支持构建脚本覆盖：scripts/build.mjs 在 cap sync 前把剥离 *.map 后的产物暂存到
 // node_modules/.cache/zcode-android-web-dist，并通过 ZCODE_ANDROID_WEB_DIR 指向它，
@@ -18,7 +20,8 @@ const config: CapacitorConfig = {
   appName: "ZCode",
   webDir,
   server: {
-    hostname: endpointOrigin.hostname,
+    // 同源 host 固定为自建中继公网入口 IP（见文件顶部注释）；不使用官方域名。
+    hostname: "8.137.101.112",
     androidScheme: "https",
     // OAuth 授权页在应用内完成登录：chat.z.ai（ZAI）与 bigmodel.cn（BigModel）。
     allowNavigation: ["chat.z.ai", "bigmodel.cn", "*.bigmodel.cn"],

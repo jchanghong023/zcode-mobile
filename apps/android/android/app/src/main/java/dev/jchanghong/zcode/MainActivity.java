@@ -36,7 +36,7 @@ import org.json.JSONObject;
 
 /**
  * 只做 UI 宿主与平台适配（返回键、下载、insets、深链），不承载业务状态；
- * 业务网络由 WebView 直连官方服务，请求分流见 ZCodeWebViewClient。
+ * 业务网络由 WebView 直连同源入口（自建中继 https://8.137.101.112），请求分流见 ZCodeWebViewClient。
  */
 public class MainActivity extends BridgeActivity {
 
@@ -75,12 +75,12 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
-        // 冷启动最早时刻触发 WebView 进程/renderer/官方域名连接预热（失败静默降级）。
+        // 冷启动最早时刻触发 WebView 进程/renderer/同源入口连接预热（失败静默降级）。
         WebViewWarmup.warmUp(this);
         registerPlugin(BlobSavePlugin.class);
         // 必须在 super.onCreate 之前：Capacitor 在 super 内创建 Bridge 并以 appUrl 发起首次
         // loadUrl。此处把深链/上次链接折算成 server.appStartPath 写入启动配置，使首次导航
-        // 即带参，消除"官方根路径 → 带参入口"的冷启动双重导航（首次加载作废的问题）。
+        // 即带参，消除"同源根路径 → 带参入口"的冷启动双重导航（首次加载作废的问题）。
         // 任何失败都静默回退到 onCreate 末尾的二次 loadUrl 既有路径，不影响启动。
         injectInitialStartPath();
         super.onCreate(savedInstanceState);
@@ -236,8 +236,8 @@ public class MainActivity extends BridgeActivity {
     }
 
     /**
-     * https://zcode.z.ai 深链：singleTask 下冷启动走 onCreate、热启动走 onNewIntent。
-     * v4 链接先转为本地 UI 的连接配置；分享等其他同源路由仍由本地资产处理。
+     * https://8.137.101.112（自建中继同源入口）深链：singleTask 下冷启动走 onCreate、
+     * 热启动走 onNewIntent。v4 链接先转为本地 UI 的连接配置；分享等其他同源路由仍由本地资产处理。
      */
     private void loadDeepLinkIfPresent(Intent intent) {
         if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) {

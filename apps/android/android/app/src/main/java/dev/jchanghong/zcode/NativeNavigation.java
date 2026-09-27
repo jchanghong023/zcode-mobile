@@ -76,7 +76,9 @@ final class NativeNavigation {
         form.addView(connectionStatus, spaced(-1, -2, 12));
 
         linkInput = new EditText(activity);
-        linkInput.setHint("https://zcode.z.ai/remote/v4?sid=…&hash=…");
+        // 提示 host 与深链同源校验一致：配对链接必须是 https://8.137.101.112/remote/v4，
+        // 官方域名的链接会因 host 不同源被 isCompleteRemoteV4Link 拒绝。
+        linkInput.setHint("https://8.137.101.112/remote/v4?sid=…&hash=…");
         linkInput.setTextColor(TEXT);
         linkInput.setHintTextColor(MUTED);
         linkInput.setTextSize(16);

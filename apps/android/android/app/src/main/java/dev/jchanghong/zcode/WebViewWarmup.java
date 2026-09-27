@@ -19,10 +19,10 @@ import java.util.concurrent.Executors;
 
 /**
  * WebView 宿主层冷启动预热：在 MainActivity 的 super.onCreate 之前触发，
- * 让 WebView/Chromium 进程初始化与到官方域名 https://zcode.z.ai 的
- * DNS/TCP/TLS 建连（含 QUIC hint）和首帧渲染并行进行，缩短业务页首次打开时间。
+ * 让 WebView/Chromium 进程初始化与到同源入口 https://8.137.101.112（自建中继
+ * 公网入口）的 TCP/TLS 建连（含 QUIC hint）和首帧渲染并行进行，缩短业务页首次打开时间。
  *
- * 为什么放宿主层：业务网络由 WebView 直连官方 https://zcode.z.ai，宿主不注入任何
+ * 为什么放宿主层：业务网络由 WebView 直连同源网络入口，宿主不注入任何
  * JS、不做网络代理、不缓存 API 响应，只提前"暖机"，不影响业务行为。
  *
  * API 依据（androidx.webkit 1.17.1，Google Maven 最新稳定版，已下载官方
@@ -43,8 +43,11 @@ public final class WebViewWarmup {
 
     private static final String TAG = "WebViewWarmup";
 
-    /** 官方业务域名，与 Manifest 深链 host、capacitor server.hostname 同源一致。 */
-    private static final String OFFICIAL_ORIGIN = "https://zcode.z.ai";
+    /**
+     * 同源网络入口（自建中继公网入口，IP 直连无 DNS 解析），与 Manifest 深链 host、
+     * capacitor server.hostname 保持一致；官方域名已不再作为 WebView 同源。
+     */
+    private static final String SAME_ORIGIN_ENTRY = "https://8.137.101.112";
 
     /**
      * startUpWebView 要求传入后台 Executor；持有静态引用防止预热期间线程池被回收，
@@ -66,18 +69,18 @@ public final class WebViewWarmup {
      * 收益最大。本类自包含，不依赖 MainActivity 的任何字段或方法。
      */
     public static void warmUp(Context context) {
-        // 先把官方域名的 preconnect 排队（该 API 明确不触发 WebView startup，
+        // 先把同源入口的 preconnect 排队（该 API 明确不触发 WebView startup，
         // WebView 启动完成的瞬间即建连），再异步启动 WebView。
-        enqueueOfficialPreconnect();
+        enqueueSameOriginPreconnect();
         startUpWebViewAsync(context.getApplicationContext());
     }
 
     /**
-     * 步骤一：向默认 Profile 排队官方域名的网络 preconnect。enqueuePreconnect 是
+     * 步骤一：向默认 Profile 排队同源入口的网络 preconnect。enqueuePreconnect 是
      * preconnect 的"不触发 startup"变体，专为冷启动这种"WebView 还没起来"的场景设计。
      */
     @OptIn(markerClass = Profile.ExperimentalPreconnect.class)
-    private static void enqueueOfficialPreconnect() {
+    private static void enqueueSameOriginPreconnect() {
         try {
             if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
                     || !WebViewFeature.isFeatureSupported(WebViewFeature.ENQUEUE_PRECONNECT)) {
@@ -86,7 +89,7 @@ public final class WebViewWarmup {
             }
             Profile profile = ProfileStore.getInstance()
                     .getOrCreateProfile(Profile.DEFAULT_PROFILE_NAME);
-            profile.enqueuePreconnect(OFFICIAL_ORIGIN);
+            profile.enqueuePreconnect(SAME_ORIGIN_ENTRY);
         } catch (Throwable t) {
             Log.w(TAG, "enqueuePreconnect 失败，忽略", t);
         }
@@ -145,12 +148,12 @@ public final class WebViewWarmup {
             }
             if (WebViewFeature.isFeatureSupported(WebViewFeature.ADD_QUIC_HINTS_V1)) {
                 // QUIC hint：告诉网络栈该 origin 可能走 QUIC/HTTP3，提前完成握手准备。
-                profile.addQuicHints(Collections.singleton(OFFICIAL_ORIGIN));
+                profile.addQuicHints(Collections.singleton(SAME_ORIGIN_ENTRY));
             }
             if (WebViewFeature.isFeatureSupported(WebViewFeature.PRECONNECT)) {
                 // preconnect 兜底：enqueuePreconnect 不受支持时这里也能直接建连；
                 // 已建连时重复调用无额外开销（官方文档注明对已访问 origin 无额外收益）。
-                profile.preconnect(OFFICIAL_ORIGIN);
+                profile.preconnect(SAME_ORIGIN_ENTRY);
             }
         } catch (Throwable t) {
             Log.w(TAG, "startup 后预热失败，忽略", t);

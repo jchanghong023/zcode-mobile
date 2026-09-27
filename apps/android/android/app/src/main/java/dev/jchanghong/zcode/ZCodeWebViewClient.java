@@ -11,7 +11,8 @@ import java.util.function.Consumer;
 
 /**
  * 同源请求分流的唯一所有者：页面与静态资源从 APK 本地资产读取，
- * /api 与 /ws 交给 WebView 网络栈直连官方服务。WebSocket 不经过此拦截器。
+ * /api 与 /ws 交给 WebView 网络栈直连同源入口（自建中继 https://8.137.101.112），
+ * host 跟随 capacitor server.hostname。WebSocket 不经过此拦截器。
  */
 public class ZCodeWebViewClient extends BridgeWebViewClient {
 

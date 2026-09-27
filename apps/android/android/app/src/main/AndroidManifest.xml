@@ -28,12 +28,14 @@
             </intent-filter>
 
             <!-- 深链：分享页与 ?remote= 远控链接；同源 URL 由本地资产与 SPA 回退响应。
-                 host 必须与 capacitor.config.ts 的 server.hostname（官方线上同源）一致。 -->
+                 host 必须与 capacitor.config.ts 的 server.hostname 一致：同源已切换为
+                 自建中继固定入口（frp 443 → 桌面 OmpCode 内嵌 relay），因此接收
+                 https://8.137.101.112 的深链；运行时校验取 bridge.getHost() 自动跟随。 -->
             <intent-filter android:autoVerify="false">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="https" android:host="zcode.z.ai" />
+                <data android:scheme="https" android:host="8.137.101.112" />
             </intent-filter>
 
         </activity>
